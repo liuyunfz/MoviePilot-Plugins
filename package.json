@@ -68,5 +68,19 @@
       "v1.1.0": "改用公共应用设备授权：授权直达链接、无 Secret/回调、授权轮询退避与重载恢复；需服务端 PUBLIC_DEVICE 支持",
       "v1.0.0": "首次发布：OAuth 授权码与 PKCE、自动轮换、定时签到、资料卡、近 14 日签到记录及授权撤销"
     }
+  },
+  "ReleaseGroupSiteBinding": {
+    "name": "官组站点绑定",
+    "description": "按官组限制下载来源，支持仓库官组选择性导入、订阅站点填充和媒体卡片记录",
+    "labels": "订阅,制作组,站点",
+    "version": "1.0.0",
+    "icon": "teamwork.png",
+    "author": "liuyunfz",
+    "level": 2,
+    "v2": true,
+    "history": {
+      "v1.0.0": "支持本地分类、选择性同步、下载前拦截、订阅自动填充与撤销、媒体卡片和历史清理"
+    },
+    "v3": false
   }
 }

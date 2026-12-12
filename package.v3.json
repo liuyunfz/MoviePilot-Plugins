@@ -1,0 +1,17 @@
+{
+  "ReleaseGroupSiteBinding": {
+    "name": "官组站点绑定",
+    "description": "按官组限制下载来源，支持仓库官组选择性导入、订阅站点填充和媒体卡片记录",
+    "labels": "订阅,制作组,站点",
+    "version": "2.0.0",
+    "icon": "teamwork.png",
+    "author": "liuyunfz",
+    "level": 2,
+    "history": {
+      "v2.0.0": "适配 MoviePilot V3 的下载事件、媒体身份和订阅事务，支持保留原有官组与绑定。",
+      "v1.0.0": "支持本地分类、选择性同步、下载前拦截、订阅自动填充与撤销、媒体卡片和历史清理"
+    },
+    "system_version": ">=3.0.0,<4",
+    "plugin_readme": "https://raw.githubusercontent.com/liuyunfz/MoviePilot-Plugins/main/doc/releasegroupsitebinding.md"
+  }
+}

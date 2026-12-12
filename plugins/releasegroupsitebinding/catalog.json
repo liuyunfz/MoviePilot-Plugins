@@ -1,0 +1,9 @@
+{
+  "schema": 1,
+  "version": "1.0.0",
+  "groups": [
+    {"id": "audiences", "name": "观众官组", "members": ["ADWeb", "ADE"]},
+    {"id": "mteam", "name": "馒头官组", "members": ["MTeam", "MTeamTV"]},
+    {"id": "ubits", "name": "UBits 官组", "members": ["UBits"]}
+  ]
+}

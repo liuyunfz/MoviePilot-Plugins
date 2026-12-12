@@ -34,7 +34,7 @@ class ProgressHelper:
         return {}
 
 
-def load_plugin(name):
+def load_plugin(name, extra_modules=None):
     values = {
         'app': {}, 'app.core': {}, 'app.helper': {}, 'app.utils': {}, 'app.db': {},
         'app.core.config': {'settings': types.SimpleNamespace(TZ='Asia/Shanghai', VERSION_FLAG='v2', PROXY={})},
@@ -47,6 +47,8 @@ def load_plugin(name):
         'app.utils.http': {'RequestUtils': object},
         'app.db.site_oper': {'SiteOper': object},
     }
+    for key, attrs in (extra_modules or {}).items():
+        values.setdefault(key, {}).update(attrs)
     saved = {name: sys.modules.get(name) for name in values}
     try:
         for key, attrs in values.items():
