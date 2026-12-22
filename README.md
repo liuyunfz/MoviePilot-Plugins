@@ -6,7 +6,7 @@
 
 | 插件 | 插件 ID | 版本 | 功能 | 使用说明 |
 | --- | --- | --- | --- | --- |
-| 连载订阅保护 | `SeriesGuard` | V2 用 1.0.0，V3 用 2.0.0 | 周更剧追平后暂缓自动完成，可按季长期保留或排除 | [配置与示例](doc/seriesguard.md) |
+| 连载订阅保护 | `SeriesGuard` | V2 用 1.1.0，V3 用 2.1.0 | 周更剧追平后暂缓完成，自动扫描历史，勾选后批量恢复漏追的剧集 | [配置与示例](doc/seriesguard.md) |
 | 官组站点绑定 | `ReleaseGroupSiteBinding` | V2 用 1.0.0，V3 用 2.0.0 | 按官组限定下载来源，可导入官组、填充订阅站点和查看媒体卡片 | [配置与示例](doc/releasegroupsitebinding.md) |
 | PT 自动任务 | `PTAutoTask` | 1.2.0 | 多站点签到、喊话、领取任务与福利，按站点汇总结果 | [配置与开发](doc/ptautotask.md) |
 | CD2 Webhook 通知 CMS | `CloudDrive2Webhook` | 1.1.1 | 命中文件事件后通知 CMS，整理中可跳过 | [Webhook 接入](doc/clouddrive2webhook.md) |

@@ -41,6 +41,10 @@ def main():
     }
     if v3:
         from app.application.chain.context import configure_chain_runtime_context_provider
+        from app.application.configuration import configure_system_config
+        from app.db.oper.systemconfig import SystemConfigOper
+
+        configure_system_config(SystemConfigOper())
         from app.application.query import DataQueryService, configure_data_query_service
         from app.db.adapters.query import SqlAlchemyDataQueryAdapter
         from app.db.adapters.subscription import _project_subscription
@@ -105,8 +109,8 @@ def main():
     assert watch["total"] == 8
     plugin = load()
     assert check() and plugin.get_data("watch:321") == watch
-    assert "周更剧" in json.dumps(plugin.get_page(), ensure_ascii=False)
-    assert watch["token"] in json.dumps(plugin.get_form())
+    assert "周更剧" in plugin.view().body.decode()
+    assert watch["token"] in plugin.options().body.decode()
     with SessionFactory() as session:
         assert session.get(Subscribe, 321).total_episode == 8
 
@@ -130,6 +134,109 @@ def main():
     assert check()
     plugin.init_plugin({"enabled": True, "excluded": [watch["token"]]})
     assert not check()
+    from threading import Event
+    from unittest.mock import patch
+
+    from app.db.models.subscribehistory import SubscribeHistory
+    from apscheduler.schedulers.background import BackgroundScheduler
+
+    plugin.init_plugin({"enabled": True})
+    (service,) = plugin.get_service()
+    scheduler = BackgroundScheduler()
+    scheduler.add_job(service["func"], service["trigger"], **service["kwargs"])
+    routes = plugin.get_api()
+    assert {r["path"] for r in routes} == {"/view", "/options", "/restore", "/scan", "/progress"}
+    assert all(
+        r["auth"] == "bear"
+        and r["dependencies"][0].dependency.__name__ == "get_current_active_superuser"
+        for r in routes
+    )
+    if v3:
+        from app.db.adapters.subscription import TransactionalSubscriptionRepository
+        from app.db.session import async_session_scope
+
+        plugin.chain.subscription_repository = TransactionalSubscriptionRepository(
+            sync_session=SessionFactory, async_session=async_session_scope
+        )
+    with SessionFactory() as session, session.begin():
+        for idx in (321, 322, 323):
+            options = {
+                "name": f"周更剧 {idx}",
+                "type": MediaType.TV.value,
+                "media_source": "themoviedb",
+                "media_id": str(idx + 468),
+                "year": "2026",
+                "season": 1,
+                "total_episode": 8,
+                "start_episode": 1,
+                "username": "tester",
+                "sites": [3],
+                "date": "2026-01-01 12:00:00",
+                "filter_groups": ["A"],
+                "save_path": "/media/tv",
+                "include": "1080",
+                "search_imdbid": 1,
+                "id": idx,
+            }
+            if v3:
+                options["owner_identity"] = "a" * 32
+            else:
+                options["tmdbid"] = idx + 468
+            session.add(SubscribeHistory(**options))
+
+    def recognize(**kwargs):
+        key = kwargs["media_id" if v3 else "mediaid"]
+        assert kwargs["cache"] is False and kwargs["meta"].begin_season == 1
+        info = MediaInfo(
+            type=MediaType.TV,
+            title="周更剧 " + str(int(key) - 468),
+            year="2026",
+            seasons={1: list(range(1, 11))},
+        )
+        info.media_id = key
+        if v3:
+            from app.schemas.types import MediaSource
+
+            info.media_source = MediaSource.TMDB
+        else:
+            info.source = "themoviedb"
+            info.tmdb_id = int(key)
+        return info
+
+    def wait_for_job():
+        for _ in range(400):
+            if not plugin._progress:
+                assert not plugin._error, plugin._error
+                return
+            Event().wait(0.03)
+        raise AssertionError("任务超时")
+
+    with patch.object(plugin.chain, "recognize_media", side_effect=recognize):
+        service["func"]()
+        wait_for_job()
+        snapshot = json.loads(plugin.view().body)["scan"]
+        assert all("stamp" not in r for r in snapshot["rows"])
+        assert sorted(r["id"] for r in snapshot["rows"]) == [322, 323], snapshot
+        with SessionFactory() as session:
+            assert session.query(Subscribe).count() == 1
+        plugin.restore({"revision": snapshot["revision"], "ids": [322]})
+        wait_for_job()
+        report = json.loads(plugin.view().body)["report"]
+        assert report["rows"][0]["status"] == "已恢复", report
+        with SessionFactory() as session:
+            assert session.query(SubscribeHistory).count() == 3
+            assert session.query(Subscribe).count() == 2
+            restored = session.query(Subscribe).filter(Subscribe.media_id == "790").one()
+            assert (restored.start_episode, restored.total_episode, restored.lack_episode) == (9, 10, 2)
+            assert restored.username == "tester" and restored.sites == [3] and restored.include == "1080"
+            assert restored.save_path == "/media/tv" and restored.filter_groups == ["A"]
+            assert not restored.manual_total_episode and restored.state == "N"
+            if v3:
+                assert restored.owner_identity == "a" * 32
+        plugin.scan_now()
+        wait_for_job()
+        assert [r["id"] for r in plugin.get_data("scan")["rows"]] == [323]
+    plugin.stop_service()
     print(f"SeriesGuard {APP_VERSION} 验证通过")
 
 

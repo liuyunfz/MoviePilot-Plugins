@@ -1,4 +1,4 @@
-"""回归测试仅模拟 MP 的插件存储和事件投递，时间由测试控制。"""
+"""回归测试模拟 MP 的插件存储、事件投递与媒体识别，时间由测试控制。"""
 
 import json
 from copy import deepcopy
@@ -48,6 +48,10 @@ def series(**kwargs):
             "type": "电视剧",
             "id": 42,
             "name": "周更剧",
+            "year": "2026",
+            "username": "tester",
+            "episode_group": None,
+            "start_episode": 1,
             "tmdbid": 345,
             "season": 1,
             "total_episode": 8,
@@ -189,8 +193,17 @@ def test_only_pinned_exclusion_and_prior_veto(plugin):
 def test_form_page_cleanup_and_id_reuse(plugin, monkeypatch):
     p, sub = plugin, series()
     monkeypatch.setattr(mod, "subscriptions", lambda: [sub, series(id=99, type="电影")])
-    form, defaults = p.get_form()
-    assert defaults == {"enabled": False, "auto": True, "days": 21, "pinned": [], "excluded": []}
+    _, defaults = p.get_form()
+    form = json.loads(p.options().body)
+    assert defaults == {
+        "enabled": False,
+        "auto": True,
+        "days": 21,
+        "pinned": [],
+        "excluded": [],
+        "daily": True,
+        "scope": 0,
+    }
     assert mod.identity(sub) in json.dumps(form) and "#99" not in json.dumps(form)
     p.init_plugin({"enabled": True, "days": "14"})
     assert check(p)
@@ -198,7 +211,7 @@ def test_form_page_cleanup_and_id_reuse(plugin, monkeypatch):
     read = p.get_data
     p.get_data = lambda key=None: read(key) if key else [NS(key=k, value=v) for k, v in p.data.items()]
     p.del_data = p.data.pop
-    assert "追平 8 集" in json.dumps(p.get_page(), ensure_ascii=False)
+    assert json.loads(p.view().body)["watches"][0]["total"] == 8
     events["delete"](p, NS(event_data={"subscribe_id": 42, "subscribe_info": vars(series(date="old"))}))
     assert p.data
     events["done"](p, NS(event_data=NS(subscribe_id=42, subscribe_info=vars(sub))))
@@ -217,11 +230,158 @@ def test_unsupported_backend_can_load():
     p = older.SeriesGuard()
     p.init_plugin({"enabled": True})
     assert "check" not in registered and not p.get_state()
-    assert "SubscribeCompletionCheck" in str(p.get_form())
+    assert "SubscribeCompletionCheck" in p.options().body.decode()
 
 
 def test_both_packages_use_same_policy():
     root = Path(__file__).resolve().parents[1]
-    assert (root / "plugins/seriesguard/guard.py").read_bytes() == (
-        root / "plugins.v3/seriesguard/guard.py"
-    ).read_bytes()
+    for file in ("guard.py", "recovery.py"):
+        assert (root / "plugins/seriesguard" / file).read_bytes() == (
+            root / "plugins.v3/seriesguard" / file
+        ).read_bytes()
+
+
+def media_for(row, count=10, **kwargs):
+    return NS(
+        **{
+            "type": mod.MediaType.TV,
+            "tmdbid": row.tmdbid,
+            "episode_group": row.episode_group,
+            "seasons": {row.season: list(range(1, count + 1))},
+            **kwargs,
+        }
+    )
+
+
+@pytest.fixture
+def store():
+    s = mod.recovery.HistoryStore(None)
+    s.records = Mock(return_value=[series()])
+    s.active = Mock(return_value=[])
+    s.identity = lambda row: ("themoviedb", str(row.tmdbid) if row.tmdbid else None)
+    s.recognize = Mock(side_effect=media_for)
+    s.add = Mock(return_value=(123, "新增订阅成功"))
+    s.stopped = Mock()
+    s.stopped.is_set.return_value = False
+    s.stopped.wait.return_value = False
+    return s
+
+
+def scan(store, days=0):
+    return mod.recovery.scan(store, days, mod.TZ, store.stopped, Mock(), mod.logger)
+
+
+def test_scan_keeps_latest_and_skips_existing_or_invalid_targets(store):
+    store.records.return_value = [
+        series(id=1, total_episode=10),
+        series(id=2, total_episode=6),
+        series(id=3, season=2),
+        series(id=4, tmdbid=444),
+        series(id=5, tmdbid=555, best_version=1),
+        series(id=6, tmdbid=555),
+        series(id=7, season=0),
+        series(id=8, tmdbid=None),
+        series(id=9, tmdbid=777, manual_total_episode=1),
+        series(id=10, tmdbid=888, total_episode=0),
+        series(id=11, tmdbid=999, start_episode=10),
+    ]
+    store.active.return_value = [series(tmdbid=444, username="other", state="P")]
+    snapshot = scan(store, 90)
+    assert snapshot["days"] == 90 and store.records.call_args.args[0]
+    assert snapshot["checked"] == 2 and snapshot["failed"] == 0
+    assert [r["id"] for r in snapshot["rows"]] == [3]
+    assert store.recognize.call_count == 2
+    store.add.assert_not_called()
+
+
+def test_scan_requires_same_media_group_season_and_contiguous_episodes(store):
+    rows = [series(id=i, tmdbid=i) for i in range(1, 8)]
+    store.records.return_value = rows
+    store.recognize.side_effect = [
+        media_for(rows[0], tmdbid=123),
+        media_for(rows[1], episode_group="alternate"),
+        media_for(rows[2], seasons={2: list(range(1, 21))}),
+        media_for(rows[3], seasons={1: [1, 2, 3, 4, 5, 6, 7, 8, 12]}),
+        RuntimeError(),
+        media_for(rows[5], count=8, status="Returning Series"),
+        media_for(rows[6], count=11, status="Ended"),
+    ]
+    snapshot = scan(store)
+    assert snapshot["failed"] == 5
+    assert [(r["id"], r["old"], r["current"]) for r in snapshot["rows"]] == [(7, 8, 11)]
+    store.add.assert_not_called()
+
+
+@pytest.mark.parametrize("ids", [None, [], [1, 1], [True], ["1"], [1, 1234]])
+def test_selection_rejects_invalid_requests(plugin, ids):
+    plugin.data["scan"] = {"revision": "latest", "rows": [{"id": 1}]}
+    with pytest.raises(mod.HTTPException) as error:
+        plugin.restore({"revision": "latest", "ids": ids})
+    assert error.value.status_code == 409 and not plugin._progress
+
+
+def test_reject_stale_busy_or_disabled(plugin, store):
+    snapshot = plugin.data["scan"] = scan(store)
+    with pytest.raises(mod.HTTPException):
+        plugin.restore({"revision": "old", "ids": [42]})
+    plugin._progress = {"action": "扫描"}
+    with pytest.raises(mod.HTTPException):
+        plugin.restore({"revision": snapshot["revision"], "ids": [42]})
+    plugin.init_plugin({"enabled": True, "daily": False})
+    assert not plugin.get_service()
+    plugin.stop_service()
+    with pytest.raises(mod.HTTPException):
+        plugin.scan_now()
+
+
+def test_restore_batch_rechecks_before_writing_and_isolates_failures(plugin, store):
+    rows = [series(id=i, tmdbid=i, sites=[5], save_path="/media", include="1080") for i in range(1, 8)]
+    store.records.return_value = rows
+    snapshot = plugin.data["scan"] = scan(store)
+    assert "/media" not in json.dumps(snapshot)
+    rows[0].include = "4K"
+    store.active.return_value = [series(tmdbid=2)]
+
+    def lookup(row):
+        if row.id == 3:
+            return media_for(row, count=11)
+        if row.id == 4:
+            raise TimeoutError()
+        if row.id == 5:
+            store.active.return_value.append(series(tmdbid=5))
+        return media_for(row)
+
+    store.recognize.side_effect = lookup
+    chosen = mod.recovery.selection(
+        snapshot, {"revision": snapshot["revision"], "ids": [1, 2, 3, 4, 5, 6]}
+    )
+    plugin._store = lambda: store
+    plugin._run_job(chosen, plugin._stopped, 0)
+    assert [r["status"] for r in plugin.data["report"]["rows"]] == [
+        "跳过",
+        "跳过",
+        "跳过",
+        "失败",
+        "跳过",
+        "已恢复",
+    ]
+    assert [r["id"] for r in plugin.data["scan"]["rows"]] == [4, 7]
+    store.add.assert_called_once()
+    row, _, options = store.add.call_args.args
+    assert row.id == 6 and row.total_episode == 8
+    assert (
+        options["start_episode"] == 9 and options["total_episode"] == 10 and options["lack_episode"] == 2
+    )
+    assert options["sites"] == [5] and options["save_path"] == "/media" and options["include"] == "1080"
+    assert options["username"] == "tester" and options["manual_total_episode"] == 0
+    assert "id" not in options and "note" not in options
+
+
+def test_stop_discards_incomplete_scan_and_prevents_pending_write(store):
+    candidate = scan(store)["rows"][0]
+    store.stopped.wait.return_value = True
+    assert scan(store) is None
+    store.stopped.is_set.return_value = True
+    status, _ = store.restore(candidate, store.records.return_value[0], store.stopped)
+    assert status == "跳过"
+    store.add.assert_not_called()
