@@ -82,5 +82,20 @@
       "v1.0.0": "支持本地分类、选择性同步、下载前拦截、订阅自动填充与撤销、媒体卡片和历史清理"
     },
     "v3": false
+  },
+  "SeriesGuard": {
+    "name": "连载订阅保护",
+    "description": "周更剧追平后暂缓自动完成，支持按季长期保留和排除。需要主程序支持订阅完成检查事件。",
+    "labels": "订阅,连续剧,动漫",
+    "version": "1.0.0",
+    "icon": "mediaplay.png",
+    "author": "liuyunfz",
+    "level": 2,
+    "history": {
+      "v1.0.0": "支持追平观察期、下一集排期、按季长期保留、排除订阅与拦截记录。"
+    },
+    "plugin_readme": "https://raw.githubusercontent.com/liuyunfz/MoviePilot-Plugins/main/doc/seriesguard.md",
+    "v2": true,
+    "v3": false
   }
 }
