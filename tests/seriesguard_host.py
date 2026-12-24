@@ -180,6 +180,7 @@ def main():
                 "filter_groups": ["A"],
                 "save_path": "/media/tv",
                 "poster": "/historical.jpg",
+                "backdrop": "/historical-wide.jpg",
                 "include": "1080",
                 "search_imdbid": 1,
                 "id": idx,
@@ -268,6 +269,15 @@ def main():
         report = json.loads(plugin.view().body)["report"]
         assert report["rows"][0]["status"] == "已恢复", report
         assert report["rows"][0]["poster"] == "https://example.org/w500/new.jpg"
+        legacy_report = plugin.get_data("report")
+        previous = legacy_report["rows"][0]
+        previous.update(poster=None, backdrop=None)
+        previous.pop("source")
+        previous.pop("media_id")
+        plugin.save_data("report", legacy_report)
+        (display,) = json.loads(plugin.view().body)["report"]["rows"]
+        assert (display["poster"], display["backdrop"]) == ("/historical.jpg", "/historical-wide.jpg")
+        assert plugin.get_data("report") == legacy_report
         with SessionFactory() as session:
             assert session.query(SubscribeHistory).count() == 7
             assert session.query(Subscribe).count() == 2

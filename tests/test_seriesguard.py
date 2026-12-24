@@ -544,3 +544,45 @@ def test_legacy_artwork_rejects_reused_history_ids():
     store.old_artwork.assert_called_once_with([3])
     assert rows[0]["poster"] == "/test.jpg"
     assert all("poster" not in item for item in rows[1:])
+
+
+@pytest.mark.parametrize("existing", [None, "", "/keep.jpg"])
+def test_report_fills_empty_images_without_changing_saved_data(plugin, store, existing):
+    plugin.stop_service()
+    plugin._store = lambda: store
+    store.old_artwork = Mock(
+        return_value={
+            42: ("周更剧", 1, "themoviedb", "345", {"poster": "/history.jpg", "backdrop": "/wide.jpg"})
+        }
+    )
+    row = {
+        "id": 42,
+        "name": "周更剧",
+        "season": 1,
+        "status": "已恢复",
+        "poster": existing,
+        "backdrop": None,
+    }
+    plugin.data["report"] = {"rows": [row]}
+    original = deepcopy(plugin.data)
+    (result,) = json.loads(plugin.view().body)["report"]["rows"]
+    assert result["poster"] == (existing or "/history.jpg")
+    assert result["backdrop"] == "/wide.jpg"
+    assert plugin.data == original
+    store.recognize.assert_not_called()
+    store.add.assert_not_called()
+
+
+def test_restore_from_pre_card_snapshot_keeps_artwork(store):
+    row = store.records.return_value[0]
+    row.backdrop = "/history-wide.jpg"
+    (old,) = scan(store)["rows"]
+    old.pop("poster")
+    old.pop("backdrop")
+    original = deepcopy(old)
+    store.recognize.side_effect = lambda r: media_for(r, poster_path="/fresh.jpg")
+    (report,) = mod.recovery.restore_batch(store, [old], store.stopped, Mock(), mod.logger)
+    assert report["status"] == "已恢复"
+    assert (report["poster"], report["backdrop"]) == ("/fresh.jpg", "/history-wide.jpg")
+    assert old == original
+    assert store.recognize.call_count == 2

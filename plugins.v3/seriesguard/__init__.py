@@ -63,7 +63,7 @@ class SeriesGuard(_PluginBase):
     plugin_name = "连载订阅保护"
     plugin_desc = "追平后暂缓完成，自动扫描订阅历史，勾选批量恢复漏追的剧集。"
     plugin_icon = "mediaplay.png"
-    plugin_version = "2.3.0"
+    plugin_version = "2.3.1"
     plugin_author = "liuyunfz"
     author_url = "https://github.com/liuyunfz"
     plugin_config_prefix = "seriesguard_"
@@ -345,8 +345,13 @@ class SeriesGuard(_PluginBase):
             }
         if report:
             report = {**report, "rows": [dict(row) for row in report["rows"]]}
+        # 旧扫描恢复后可能已写入空值。只在返回副本中补图，保留原记录。
         legacy = [
-            row for data in (snapshot, report) if data for row in data["rows"] if "poster" not in row
+            row
+            for data in (snapshot, report)
+            if data
+            for row in data["rows"]
+            if not row.get("poster") or not row.get("backdrop")
         ]
         if legacy:
             try:

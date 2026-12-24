@@ -57,6 +57,12 @@ def artwork(row, media=None):
     return result
 
 
+def fill_missing_images(target, images):
+    for key in ("poster", "backdrop"):
+        if not target.get(key) and images.get(key):
+            target[key] = images[key]
+
+
 def _owner(row):
     return field(row, "owner_identity") or row.username or ""
 
@@ -239,10 +245,13 @@ class HistoryStore:
             "reason": reason or "本季已收录更多集数",
         }
 
-    def restore(self, candidate, row, stopped, tz=None):
+    def restore(self, candidate, row, stopped, tz=None, *, images=None):
         if not row or self.stamp(row) != candidate["stamp"]:
             return "跳过", "已有订阅或历史已变化，请重新扫描"
         media, total = self.inspect(row)
+        # 旧扫描快照没有图片。复用恢复前已核验的媒体与历史，不额外请求数据源。
+        if images is not None and not all(images.values()):
+            fill_missing_images(images, artwork(row, media))
         if total != candidate["current"]:
             return "跳过", "本季集数已变化，请重新扫描"
         # 识别可能需要数秒。写入前再次读取最新历史和订阅，避免覆盖用户刚做的调整。
@@ -289,7 +298,7 @@ def fill_old_artwork(store, rows):
             continue
         if "media_id" in row and (row["source"], row["media_id"]) != (source, mid):
             continue
-        row.update(images)
+        fill_missing_images(row, images)
 
 
 def selection(snapshot, body):
@@ -347,8 +356,9 @@ def restore_batch(store, chosen, stopped, progress, logger, tz=None):
         progress(index, len(chosen))
         if stopped.is_set():
             break
+        images = artwork(item)
         try:
-            status, detail = store.restore(item, history.get(item["id"]), stopped, tz)
+            status, detail = store.restore(item, history.get(item["id"]), stopped, tz, images=images)
         except Exception as exc:  # noqa: BLE001 - 一条失败不影响其余选择
             logger.error(f"连载保护恢复历史 #{item['id']} 异常，{type(exc).__name__}")
             status, detail = "失败", "请检查数据源和当前订阅，重新扫描后再试"
@@ -357,7 +367,9 @@ def restore_batch(store, chosen, stopped, progress, logger, tz=None):
                 "id": item["id"],
                 "name": item["name"],
                 "year": item.get("year"),
-                **artwork(item),
+                **images,
+                "source": item["source"],
+                "media_id": item["media_id"],
                 "season": item["season"],
                 "status": status,
                 "detail": detail,
