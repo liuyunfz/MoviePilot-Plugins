@@ -3,6 +3,7 @@
 import json
 import os
 import sys
+from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -22,7 +23,7 @@ def main():
     from app.db.models.subscribe import Subscribe
     from app.schemas.event import SubscribeCompletionCheckEventData
     from app.schemas.types import MediaType
-    from seriesguard import CHECK, SeriesGuard, eventmanager
+    from seriesguard import CHECK, TZ, SeriesGuard, eventmanager
 
     fields = {
         "id": 321,
@@ -178,11 +179,31 @@ def main():
                 "search_imdbid": 1,
                 "id": idx,
             }
-            if v3:
+            if hasattr(SubscribeHistory, "owner_identity"):
                 options["owner_identity"] = "a" * 32
-            else:
+            elif not v3:
                 options["tmdbid"] = idx + 468
             session.add(SubscribeHistory(**options))
+
+        # 周更节目反复完成，当前分季仍停在第 18 集，另有 40 集特别篇。
+        for offset, (days, count) in enumerate([(35, 10), (25, 12), (21, 14), (7, 18)]):
+            extra = {} if v3 else {"tmdbid": 800}
+            session.add(
+                SubscribeHistory(
+                    id=400 + offset,
+                    name="周更节目",
+                    year="2026",
+                    type=MediaType.TV.value,
+                    media_source="themoviedb",
+                    media_id="800",
+                    season=1,
+                    total_episode=count,
+                    start_episode=0,
+                    date=(datetime.now(TZ) - timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S"),
+                    username="tester",
+                    **extra,
+                )
+            )
 
     def recognize(**kwargs):
         key = kwargs["media_id" if v3 else "mediaid"]
@@ -193,6 +214,10 @@ def main():
             year="2026",
             seasons={1: list(range(1, 11))},
         )
+        if str(key) == "800":
+            info.title = "周更节目"
+            info.status = "Returning Series"
+            info.seasons = {0: list(range(1, 41)), 1: list(range(1, 19))}
         info.media_id = key
         if v3:
             from app.schemas.types import MediaSource
@@ -216,7 +241,7 @@ def main():
         wait_for_job()
         snapshot = json.loads(plugin.view().body)["scan"]
         assert all("stamp" not in r for r in snapshot["rows"])
-        assert sorted(r["id"] for r in snapshot["rows"]) == [322, 323], snapshot
+        assert sorted(r["id"] for r in snapshot["rows"]) == [322, 323, 403], snapshot
         with SessionFactory() as session:
             assert session.query(Subscribe).count() == 1
         plugin.restore({"revision": snapshot["revision"], "ids": [322]})
@@ -224,17 +249,46 @@ def main():
         report = json.loads(plugin.view().body)["report"]
         assert report["rows"][0]["status"] == "已恢复", report
         with SessionFactory() as session:
-            assert session.query(SubscribeHistory).count() == 3
+            assert session.query(SubscribeHistory).count() == 7
             assert session.query(Subscribe).count() == 2
             restored = session.query(Subscribe).filter(Subscribe.media_id == "790").one()
             assert (restored.start_episode, restored.total_episode, restored.lack_episode) == (9, 10, 2)
             assert restored.username == "tester" and restored.sites == [3] and restored.include == "1080"
             assert restored.save_path == "/media/tv" and restored.filter_groups == ["A"]
             assert not restored.manual_total_episode and restored.state == "N"
-            if v3:
+            if hasattr(SubscribeHistory, "owner_identity"):
                 assert restored.owner_identity == "a" * 32
-        plugin.scan_now()
+        (waiting,) = [r for r in snapshot["rows"] if r["waiting"]]
+        assert waiting["id"] == 403 and waiting["current"] == waiting["old"] == 18
+        assert "12、14、18" in waiting["reason"]
+        plugin.restore({"revision": snapshot["revision"], "ids": [403], "waiting": True})
         wait_for_job()
+        assert plugin.get_data("report")["rows"][0]["status"] == "已恢复", plugin.get_data("report")
+        with SessionFactory() as session:
+            row = session.query(Subscribe).filter(Subscribe.media_id == "800").one()
+            assert (row.state, row.start_episode, row.total_episode, row.lack_episode) == (
+                "R",
+                19,
+                18,
+                0,
+            )
+            assert not row.manual_total_episode
+            sub = _project_subscription(row) if v3 else row
+        meta.begin_season = 1
+        media = recognize(cache=False, meta=meta, **({"media_id": "800"} if v3 else {"mediaid": "800"}))
+        chain.finish_subscribe_or_not(subscribe=sub, mediainfo=media, meta=meta, force=True)
+        assert plugin.get_data(f"watch:{sub.id}")["total"] == 18
+        plugin = load()
+        assert check()
+        media.seasons[1].extend([19, 20])
+        chain._SubscribeChain__refresh_total_episode_before_completion(subscribe=sub, mediainfo=media)
+        with SessionFactory() as session:
+            row = session.get(Subscribe, sub.id)
+            assert (row.start_episode, row.total_episode, row.lack_episode) == (19, 20, 2)
+            assert session.query(SubscribeHistory).count() == 7
+        with patch.object(plugin.chain, "recognize_media", side_effect=recognize):
+            plugin.scan_now()
+            wait_for_job()
         assert [r["id"] for r in plugin.get_data("scan")["rows"]] == [323]
     plugin.stop_service()
     print(f"SeriesGuard {APP_VERSION} 验证通过")

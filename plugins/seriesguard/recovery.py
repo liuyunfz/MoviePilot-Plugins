@@ -8,8 +8,10 @@ from uuid import uuid4
 from app.schemas.types import MediaType
 from sqlalchemy import select
 
-from .guard import field, number
+from .guard import ENDED, air_date, field, number, season_done
 
+SCAN_VERSION = 2
+ONGOING = {"returning series", "in production", "releasing", "ongoing", "连载中", "播出中"}
 SCOPES = (30, 90, 180, 365, 0)
 # 只恢复历史表实际保存的订阅偏好，排除历史主键、时间、旧状态和进度。
 PREFERENCES = (
@@ -32,6 +34,56 @@ PREFERENCES = (
     "filter_groups",
     "search_interval",
 )
+
+
+def _owner(row):
+    return field(row, "owner_identity") or row.username or ""
+
+
+def _growth(row, previous, today):
+    """按日期倒序找出包含最新完成记录的三次增长，排除同日重订。"""
+    latest = air_date(str(row.date)[:10])
+    if not latest or not 0 <= (today - latest).days <= 14:
+        return None
+    # 较早记录与最新记录间必须存在集数严格居中的一天。
+    middle = None
+    by_day = {}
+    for old in previous:
+        day = air_date(str(old.date)[:10])
+        if (
+            day
+            and day < latest
+            and 0 <= (today - day).days < 30
+            and old.total_episode < row.total_episode
+        ):
+            by_day.setdefault(day, set()).add(old.total_episode)
+    for day in sorted(by_day, reverse=True):
+        totals = by_day[day]
+        if middle and min(totals) < middle:
+            return (
+                f"近 30 天三次完成时分别为 {min(totals)}、{middle}、{row.total_episode} 集，仍标为连载"
+            )
+        middle = max(middle or 0, max(totals))
+    return None
+
+
+def waiting_reason(row, media, previous, today):
+    """仅在同一季总数未变时使用。整剧续订状态本身不能证明本季还会更新。"""
+    if row.episode_group or number(row.start_episode) > row.total_episode:
+        return None
+    raw = field(media, "tmdb_info") or {}
+    status = str(field(media, "status") or field(raw, "status") or "").strip().lower()
+    last = field(media, "last_episode_to_air") or field(raw, "last_episode_to_air")
+    if status in ENDED or season_done(media, last, row.season, row.total_episode, today):
+        return None
+    upcoming = field(media, "next_episode_to_air") or field(raw, "next_episode_to_air")
+    season = number(field(upcoming, "season_number"))
+    episode = number(field(upcoming, "episode_number"))
+    if season == row.season and episode > row.total_episode:
+        return f"数据源已预告本季第 {episode} 集"
+    if season > row.season or status not in ONGOING:
+        return None
+    return _growth(row, previous, today)
 
 
 class HistoryStore:
@@ -78,20 +130,30 @@ class HistoryStore:
             return None
         return str(source), str(mid), row.season, row.episode_group or ""
 
-    def latest(self, cutoff=None, target=None):
+    def latest(self, cutoff=None, target=None, trails=None):
         # 暂停中的订阅也占用同一目标。先去重再筛选，避免回退到更早的低集数记录。
         occupied = {self.target(row) for row in self.active(target)}
         result = {}
+        newest = {}
         for row in self.records(cutoff, target):
             key = self.target(row)
             if not key or key in occupied:
                 continue
-            occupied.add(key)
+            first = newest.setdefault(key, row)
             if row.best_version or field(row, "manual_total_episode") or number(row.total_episode) < 1:
                 continue
-            if number(row.start_episode) > row.total_episode:
+            # 等待新集时起始集恰为上次总数 + 1。若等待期满后再次完成，仍允许日后发现新增集。
+            if number(row.start_episode) > row.total_episode + 1:
                 continue
-            result[row.id] = row
+            if first is row:
+                result[row.id] = row
+            elif (
+                trails is not None
+                and first.id in result
+                and _owner(first) == _owner(row)
+                and number(row.start_episode) <= row.total_episode
+            ):
+                trails.setdefault(first.id, []).append(row)
         return result
 
     def inspect(self, row):
@@ -122,7 +184,7 @@ class HistoryStore:
         ]
         return sha256(json.dumps(data, sort_keys=True, default=str).encode()).hexdigest()
 
-    def preview(self, row, current):
+    def preview(self, row, current, reason=None):
         source, mid, *_ = self.target(row)
         return {
             "id": row.id,
@@ -137,21 +199,30 @@ class HistoryStore:
             "media_id": mid,
             "old": row.total_episode,
             "current": current,
+            "waiting": bool(reason),
+            "reason": reason or "本季已收录更多集数",
         }
 
-    def restore(self, candidate, row, stopped):
+    def restore(self, candidate, row, stopped, tz=None):
         if not row or self.stamp(row) != candidate["stamp"]:
             return "跳过", "已有订阅或历史已变化，请重新扫描"
         media, total = self.inspect(row)
         if total != candidate["current"]:
             return "跳过", "本季集数已变化，请重新扫描"
         # 识别可能需要数秒。写入前再次读取最新历史和订阅，避免覆盖用户刚做的调整。
-        current = self.latest(target=self.target(row)).get(row.id)
-        if not current or self.stamp(current) != candidate["stamp"] or total <= current.total_episode:
+        trails = {}
+        current = self.latest(target=self.target(row), trails=trails).get(row.id)
+        if not current or self.stamp(current) != candidate["stamp"] or total < current.total_episode:
             return "跳过", "已有订阅或历史发生变化"
+        waiting = total == current.total_episode
+        if waiting:
+            reason = waiting_reason(current, media, trails.get(current.id, []), datetime.now(tz).date())
+            if not candidate.get("waiting") or not reason or reason != candidate.get("reason"):
+                return "跳过", "连载依据已变化，请重新扫描"
         options = {key: getattr(current, key) for key in PREFERENCES if hasattr(current, key)}
         options.update(
-            state="N",
+            # 等待时使用空的目标区间，不虚增总集数，也不触发新订阅的首次全量搜索。
+            state="R" if waiting else "N",
             best_version=0,
             manual_total_episode=0,
             start_episode=current.total_episode + 1,
@@ -165,6 +236,8 @@ class HistoryStore:
             return "失败", "MP 未能新增订阅"
         if message == "订阅已存在":
             return "跳过", "已存在相同订阅"
+        if waiting:
+            return "已恢复", f"订阅 #{sid}，已追平 {total} 集，等待第 {total + 1} 集"
         return "已恢复", f"订阅 #{sid}，从第 {options['start_episode']} 集继续"
 
 
@@ -177,30 +250,46 @@ def selection(snapshot, body):
     candidates = {r["id"]: r for r in snapshot["rows"]}
     if len(set(ids)) != len(ids) or not set(ids).issubset(candidates):
         raise ValueError("选择中包含重复或失效的记录，请刷新重试")
-    return [candidates[i] for i in ids]
+    chosen = [candidates[i] for i in ids]
+    # 旧版界面的全选不能误恢复尚无新增集数的记录。
+    if any(bool(item.get("waiting")) != (body.get("waiting") is True) for item in chosen):
+        raise ValueError("请按候选类型分别选择并确认恢复")
+    return chosen
 
 
 def scan(store, days, tz, stopped, progress, logger):
     now = datetime.now(tz)
     cutoff = (now - timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S") if days else None
-    history = store.latest(cutoff)
-    result = {"revision": uuid4().hex, "days": days, "checked": len(history), "failed": 0, "rows": []}
+    trails = {}
+    history = store.latest(cutoff, trails=trails)
+    result = {
+        "version": SCAN_VERSION,
+        "revision": uuid4().hex,
+        "days": days,
+        "checked": len(history),
+        "failed": 0,
+        "rows": [],
+    }
     for index, row in enumerate(history.values()):
         progress(index, len(history))
         if stopped.wait(0.2 if index else 0):
             return None
         try:
-            _, total = store.inspect(row)
-            if total > row.total_episode:
-                result["rows"].append(store.preview(row, total))
+            media, total = store.inspect(row)
+            reason = None
+            if total == row.total_episode:
+                reason = waiting_reason(row, media, trails.get(row.id, []), now.date())
+            if total > row.total_episode or reason:
+                result["rows"].append(store.preview(row, total, reason))
         except Exception as exc:  # noqa: BLE001 - 数据源异常只影响当前条目
             result["failed"] += 1
             logger.warning(f"连载保护未能核对历史 #{row.id}（{row.name}），{type(exc).__name__}")
+    result["matched"] = len(result["rows"])
     result["date"] = datetime.now(tz).strftime("%Y-%m-%d %H:%M")
     return result
 
 
-def restore_batch(store, chosen, stopped, progress, logger):
+def restore_batch(store, chosen, stopped, progress, logger, tz=None):
     history = store.latest()
     results = []
     for index, item in enumerate(chosen):
@@ -208,7 +297,7 @@ def restore_batch(store, chosen, stopped, progress, logger):
         if stopped.is_set():
             break
         try:
-            status, detail = store.restore(item, history.get(item["id"]), stopped)
+            status, detail = store.restore(item, history.get(item["id"]), stopped, tz)
         except Exception as exc:  # noqa: BLE001 - 一条失败不影响其余选择
             logger.error(f"连载保护恢复历史 #{item['id']} 异常，{type(exc).__name__}")
             status, detail = "失败", "请检查数据源和当前订阅，重新扫描后再试"

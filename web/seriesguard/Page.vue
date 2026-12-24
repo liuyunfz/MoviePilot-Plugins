@@ -12,7 +12,16 @@ const tab = ref("scan"),
   selected = ref([]),
   page = ref(1);
 const busy = computed(() => sending.value || !!state.value?.progress?.action);
-const rows = computed(() => state.value?.scan?.rows || []);
+const waiting = ref(false);
+const candidates = computed(() => state.value?.scan?.rows || []);
+const pending = computed(() => candidates.value.filter((r) => r.waiting));
+const added = computed(() => candidates.value.filter((r) => !r.waiting));
+const rows = computed(() => (waiting.value ? pending.value : added.value));
+function showGroup(value) {
+  if (waiting.value === value) return;
+  reset();
+  waiting.value = value;
+}
 const matches = computed(() =>
   rows.value.filter((row) =>
     [row.name, row.user, row.media_id].some((v) =>
@@ -67,13 +76,22 @@ async function read() {
   try {
     const data = await props.api.get(path + "view");
     if (closed) return;
-    if (data.scan?.revision !== state.value?.scan?.revision) reset();
-    else if (data.scan) {
+    if (data.scan?.revision !== state.value?.scan?.revision) {
+      reset();
+      waiting.value =
+        data.scan?.rows?.length > 0 && data.scan.rows.every((r) => r.waiting);
+    } else if (data.scan) {
       const ids = new Set(data.scan.rows.map((r) => r.id));
       selected.value = selected.value.filter((id) => ids.has(id));
     }
     if (data.progress.action) timer = setTimeout(poll, 2000);
     state.value = data;
+    if (!rows.value.length && candidates.value.length)
+      showGroup(!waiting.value);
+    page.value = Math.min(
+      page.value,
+      Math.max(1, Math.ceil(matches.value.length / 10)),
+    );
   } catch (e) {
     problem(e);
   }
@@ -86,7 +104,11 @@ async function submit(action) {
   try {
     const body =
       action === "restore"
-        ? { revision: state.value.scan.revision, ids: selected.value.slice() }
+        ? {
+            revision: state.value.scan.revision,
+            ids: selected.value.slice(),
+            waiting: waiting.value,
+          }
         : {};
     await props.api.post(path + action, body);
     reset();
@@ -163,7 +185,7 @@ onUnmounted(() => {
       <template v-if="tab === 'scan'">
         <div class="bar">
           <div>
-            <h3>疑似提前完成 · {{ rows.length }}</h3>
+            <h3>历史候选 · {{ candidates.length }}</h3>
             <div class="text-caption text-medium-emphasis">
               {{ scope(state.scope) }} ·
               {{ state.daily ? "每日 04:10 自动扫描" : "手动扫描" }}
@@ -185,8 +207,55 @@ onUnmounted(() => {
             >。
           </template>
           <template v-else>尚未完成扫描。可随时刷新查看进度。</template>
-          同一季总集数增加时才会列出。若当时有意只订部分集数，请勿勾选。
+          <template v-if="state.scan && !state.scan.version"
+            >上次结果未检查连载迹象，请重新扫描。</template
+          >
+          <template v-else-if="state.scan">
+            {{
+              Math.max(
+                0,
+                state.scan.checked -
+                  state.scan.failed -
+                  (state.scan.matched ?? candidates.length),
+              )
+            }}
+            条证据不足。
+          </template>
         </div>
+        <div v-if="candidates.length" class="d-flex flex-wrap ga-2 mb-3">
+          <VBtn
+            v-for="group in [false, true]"
+            :key="String(group)"
+            size="small"
+            :variant="waiting === group ? 'flat' : 'outlined'"
+            color="primary"
+            :aria-pressed="waiting === group"
+            :disabled="busy"
+            @click="showGroup(group)"
+          >
+            {{ group ? "疑似仍在连载" : "已有新增集数" }} ({{
+              group ? pending.length : added.length
+            }})
+          </VBtn>
+        </div>
+        <VAlert
+          v-if="waiting && rows.length"
+          type="warning"
+          variant="tonal"
+          density="compact"
+          class="mb-3 text-body-2"
+          :icon="false"
+        >
+          <span class="text-high-emphasis"
+            >集数尚未增加。确认后从下一集开始追更。请核实节目仍在更新。</span
+          >
+          <template v-if="!state.auto"
+            >当前未开启自动保护，MP 可能再次完成该订阅。</template
+          >
+        </VAlert>
+        <p v-else-if="rows.length" class="mb-3 text-body-2">
+          仅恢复本季新增集数。若当时有意只订部分集数，请勿勾选。
+        </p>
         <template v-if="rows.length">
           <VTextField
             v-model="search"
@@ -244,10 +313,20 @@ onUnmounted(() => {
                 }}
                 {{ r.group ? "· 剧集组 " + r.group : "" }}
               </div>
+              <div v-if="r.waiting" class="text-caption mt-1">
+                {{ r.reason }}
+              </div>
             </div>
             <div class="counts">
-              <strong>{{ r.old }} → {{ r.current }} 集</strong>
-              <div class="text-caption">从第 {{ r.old + 1 }} 集续订</div>
+              <strong v-if="r.waiting">已追平 {{ r.old }} 集</strong>
+              <strong v-else>{{ r.old }} → {{ r.current }} 集</strong>
+              <div class="text-caption">
+                {{
+                  r.waiting
+                    ? "等待第 " + (r.old + 1) + " 集"
+                    : "从第 " + (r.old + 1) + " 集续订"
+                }}
+              </div>
             </div>
           </label>
           <VPagination
@@ -261,7 +340,7 @@ onUnmounted(() => {
           <p v-if="!matches.length" class="empty">没有匹配的记录</p>
         </template>
         <div v-else-if="!busy && state.scan" class="empty">
-          当前没有待恢复的订阅
+          {{ candidates.length ? "此分类暂无候选" : "当前没有待恢复的订阅" }}
         </div>
       </template>
       <template v-else-if="tab === 'report'">
@@ -306,13 +385,28 @@ onUnmounted(() => {
         <VCard class="pa-5">
           <h3>确认恢复 {{ chosen.length }} 条订阅？</h3>
           <p class="text-body-2 my-3">
-            保留原历史，沿用历史中的站点和过滤规则。恢复后 MoviePilot
-            可能自动搜索并下载新增集数。
+            保留原历史，沿用历史中的站点和过滤规则。
+            <template v-if="waiting">
+              这些剧集当前没有新增集数，恢复后等待下一集。
+              {{
+                state.auto
+                  ? "追平后按 " +
+                    state.days +
+                    " 天观察期保护，确认完结可提前放行。"
+                  : "自动保护已关闭，MP 可能再次完成该订阅。"
+              }}
+            </template>
+            MoviePilot 可能自动搜索并下载新增集数。
           </p>
           <div style="max-height: 40vh; overflow: auto">
             <div class="py-1" v-for="r in chosen" :key="r.id">
               {{ r.name }} · 第 {{ r.season }} 季 ·
-              {{ r.user || "未绑定用户" }} · 从第 {{ r.old + 1 }} 集开始
+              {{ r.user || "未绑定用户" }} ·
+              {{
+                waiting
+                  ? "等待第 " + (r.old + 1) + " 集"
+                  : "从第 " + (r.old + 1) + " 集开始"
+              }}
             </div>
           </div>
           <div class="d-flex justify-end ga-2 mt-4">

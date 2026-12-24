@@ -2,7 +2,7 @@
 
 import json
 from copy import deepcopy
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest.mock import Mock
@@ -385,3 +385,118 @@ def test_stop_discards_incomplete_scan_and_prevents_pending_write(store):
     status, _ = store.restore(candidate, store.records.return_value[0], store.stopped)
     assert status == "跳过"
     store.add.assert_not_called()
+
+
+def recent_rows(counts=(18, 14, 12), ages=(7, 21, 25), **kw):
+    today = datetime.now(mod.TZ).date()
+    return [
+        series(
+            id=i,
+            date=(today - timedelta(days=d)).isoformat() + " 12:00:00",
+            total_episode=n,
+            start_episode=0,
+            **kw,
+        )
+        for i, (n, d) in enumerate(zip(counts, ages), 1)
+    ]
+
+
+def ongoing(row, **kw):
+    return media_for(row, row.total_episode, **{"status": "Returning Series", **kw})
+
+
+def test_repeated_completions_and_upgrade(plugin, store):
+    plugin.data["scan"] = {"days": 0, "rows": []}
+    assert "next_run_time" in plugin.get_service()[0]["kwargs"]
+    store.records.return_value = recent_rows()
+    store.recognize.side_effect = ongoing
+    snapshot = scan(store, 30)
+    assert snapshot["checked"] == snapshot["matched"] == store.recognize.call_count == 1
+    (candidate,) = snapshot["rows"]
+    assert candidate["waiting"] and "12、14、18" in candidate["reason"]
+    assert candidate["old"] == candidate["current"] == 18
+    assert store.add.call_count == 0
+    plugin.init_plugin({"enabled": True, "scope": 30})
+    plugin.data["scan"] = snapshot
+    assert "next_run_time" not in plugin.get_service()[0]["kwargs"]
+    body = {"ids": [candidate["id"]], "revision": snapshot["revision"]}
+    with pytest.raises(ValueError):
+        mod.recovery.selection(snapshot, body)
+    assert mod.recovery.selection(snapshot, dict(body, waiting=True)) == [candidate]
+    snapshot["rows"].append({"id": 777, "waiting": False})
+    with pytest.raises(ValueError):
+        mod.recovery.selection(snapshot, dict(body, ids=[1, 777], waiting=True))
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"status": "Ended"},
+        {"status": "Canceled"},
+        {"status": ""},
+        {"last_episode_to_air": {"season_number": 1, "episode_number": 18, "episode_type": "finale"}},
+        {"last_episode_to_air": {"season_number": 2, "episode_number": 1}},
+        {"season_info": [{"season_number": 2, "air_date": "2021-01-01"}]},
+        {"next_episode_to_air": {"season_number": 2, "episode_number": 1}},
+        {"seasons": {1: list(range(1, 18))}},
+    ],
+)
+def test_no_waiting_with_conflicting_or_insufficient_data(store, changes):
+    store.records.return_value = recent_rows()
+    store.recognize.side_effect = lambda row: ongoing(row, **changes)
+    snapshot = scan(store)
+    assert not snapshot["rows"] and not snapshot["failed"]
+
+
+@pytest.mark.parametrize(
+    "counts,ages,extra",
+    [
+        ((18, 14), (7, 21), {}),
+        ((18, 14, 14), (7, 21, 25), {}),
+        ((18, 12, 14), (7, 21, 25), {}),
+        ((18, 14, 12), (7, 21, 21), {}),
+        ((18, 14, 12), (15, 21, 25), {}),
+        ((18, 14, 12), (7, 21, 31), {}),
+        ((18, 14, 12), (7, 21, 25), {"username": "someone_else"}),
+        ((18, 14, 12), (7, 21, 25), {"owner_identity": "another_identity"}),
+        ((18, 14, 12), (7, 21, 25), {"best_version": 1}),
+        ((18, 14, 12), (7, 21, 25), {"manual_total_episode": 1}),
+        ((18, 14, 12), (7, 21, 25), {"season": 2}),
+        ((18, 14, 12), (7, 21, 25), {"episode_group": "other"}),
+    ],
+)
+def test_no_waiting_without_recent_same_owner_growth(store, counts, ages, extra):
+    rows = recent_rows(counts, ages)
+    vars(rows[-1]).update(extra)
+    store.records.return_value = rows
+    store.recognize.side_effect = ongoing
+    assert not scan(store)["rows"]
+
+
+def test_next_episode_preview_and_live_recheck(store):
+    row = store.records.return_value[0]
+    preview = {"season_number": 1, "episode_number": 9, "air_date": "2099-01-01"}
+    store.recognize.side_effect = lambda r: ongoing(
+        r, status="", tmdb_info={"next_episode_to_air": preview}
+    )
+    (candidate,) = scan(store)["rows"]
+    assert candidate["waiting"] and "预告" in candidate["reason"]
+    for lookup in [ongoing, media_for]:
+        store.recognize.side_effect = lookup
+        assert store.restore(candidate, row, store.stopped)[0] == "跳过"
+    store.add.assert_not_called()
+
+
+def test_refresh_waiting_evidence_and_expired_wait(store):
+    rows = recent_rows(ages=(14, 21, 29))
+    store.records.return_value = rows
+    store.recognize.side_effect = ongoing
+    (candidate,) = scan(store)["rows"]
+    rows.pop()
+    assert store.restore(candidate, rows[0], store.stopped)[0] == "跳过"
+    store.add.assert_not_called()
+    rows[0].start_episode = 19
+    assert not scan(store)["rows"]
+    store.recognize.side_effect = lambda r: media_for(r, count=20, status="Ended")
+    (candidate,) = scan(store)["rows"]
+    assert not candidate["waiting"] and candidate["current"] == 20

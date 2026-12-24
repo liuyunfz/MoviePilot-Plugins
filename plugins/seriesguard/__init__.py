@@ -42,7 +42,7 @@ class SeriesGuard(_PluginBase):
     plugin_name = "连载订阅保护"
     plugin_desc = "追平后暂缓完成，自动扫描订阅历史，勾选批量恢复漏追的剧集。"
     plugin_icon = "mediaplay.png"
-    plugin_version = "1.1.0"
+    plugin_version = "1.2.0"
     plugin_author = "liuyunfz"
     author_url = "https://github.com/liuyunfz"
     plugin_config_prefix = "seriesguard_"
@@ -121,7 +121,7 @@ class SeriesGuard(_PluginBase):
             return []
         last = self.get_data("scan") or {}
         kwargs = {"hour": 4, "minute": 10, "timezone": TZ, "coalesce": True}
-        if last.get("days") != self._scope:
+        if last.get("days") != self._scope or last.get("version") != recovery.SCAN_VERSION:
             kwargs["next_run_time"] = datetime.now(TZ) + timedelta(seconds=30)
         return [
             {
@@ -188,7 +188,7 @@ class SeriesGuard(_PluginBase):
                     if snapshot and not stopped.is_set():
                         self.save_data("scan", snapshot)
             else:
-                results = recovery.restore_batch(store, chosen, stopped, progress, logger)
+                results = recovery.restore_batch(store, chosen, stopped, progress, logger, TZ)
                 with self._lock:
                     if stopped.is_set():
                         return
@@ -313,6 +313,8 @@ class SeriesGuard(_PluginBase):
                 {
                     "enabled": self._enabled,
                     "daily": self._daily,
+                    "auto": self._auto,
+                    "days": self._days,
                     "scope": self._scope,
                     "warning": UNSUPPORTED if not CHECK else self._error,
                     "scan": snapshot,
