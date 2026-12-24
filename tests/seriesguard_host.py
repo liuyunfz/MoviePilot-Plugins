@@ -27,6 +27,8 @@ def main():
 
     fields = {
         "id": 321,
+        "poster": "/active.jpg",
+        "backdrop": "/wide.jpg",
         "type": MediaType.TV.value,
         "name": "周更剧",
         "state": "R",
@@ -112,6 +114,8 @@ def main():
     assert check() and plugin.get_data("watch:321") == watch
     assert "周更剧" in plugin.view().body.decode()
     assert watch["token"] in plugin.options().body.decode()
+    assert json.loads(plugin.options().body)["items"][0]["poster"] == "/active.jpg"
+    assert json.loads(plugin.view().body)["watches"][0]["backdrop"] == "/wide.jpg"
     with SessionFactory() as session:
         assert session.get(Subscribe, 321).total_episode == 8
 
@@ -175,6 +179,7 @@ def main():
                 "date": "2026-01-01 12:00:00",
                 "filter_groups": ["A"],
                 "save_path": "/media/tv",
+                "poster": "/historical.jpg",
                 "include": "1080",
                 "search_imdbid": 1,
                 "id": idx,
@@ -218,6 +223,7 @@ def main():
             info.title = "周更节目"
             info.status = "Returning Series"
             info.seasons = {0: list(range(1, 41)), 1: list(range(1, 19))}
+        info.poster_path = "https://example.org/original/new.jpg"
         info.media_id = key
         if v3:
             from app.schemas.types import MediaSource
@@ -241,6 +247,19 @@ def main():
         wait_for_job()
         snapshot = json.loads(plugin.view().body)["scan"]
         assert all("stamp" not in r for r in snapshot["rows"])
+        assert all(r["poster"] == "https://example.org/w500/new.jpg" for r in snapshot["rows"])
+        # 升级旧版快照时从本地历史补图，不改变扫描版本、恢复校验字段和保存的结果。
+        old = plugin.get_data("scan")
+        for r in old["rows"]:
+            r.pop("poster")
+            r.pop("backdrop")
+        plugin.save_data("scan", old)
+        legacy = json.loads(plugin.view().body)["scan"]
+        assert next(r for r in legacy["rows"] if r["id"] == 322)["poster"] == "/historical.jpg"
+        assert plugin.get_data("scan") == old
+        plugin.scan_now()
+        wait_for_job()
+        snapshot = json.loads(plugin.view().body)["scan"]
         assert sorted(r["id"] for r in snapshot["rows"]) == [322, 323, 403], snapshot
         with SessionFactory() as session:
             assert session.query(Subscribe).count() == 1
@@ -248,6 +267,7 @@ def main():
         wait_for_job()
         report = json.loads(plugin.view().body)["report"]
         assert report["rows"][0]["status"] == "已恢复", report
+        assert report["rows"][0]["poster"] == "https://example.org/w500/new.jpg"
         with SessionFactory() as session:
             assert session.query(SubscribeHistory).count() == 7
             assert session.query(Subscribe).count() == 2

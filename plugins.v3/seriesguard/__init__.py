@@ -63,7 +63,7 @@ class SeriesGuard(_PluginBase):
     plugin_name = "连载订阅保护"
     plugin_desc = "追平后暂缓完成，自动扫描订阅历史，勾选批量恢复漏追的剧集。"
     plugin_icon = "mediaplay.png"
-    plugin_version = "2.2.0"
+    plugin_version = "2.3.0"
     plugin_author = "liuyunfz"
     author_url = "https://github.com/liuyunfz"
     plugin_config_prefix = "seriesguard_"
@@ -286,7 +286,12 @@ class SeriesGuard(_PluginBase):
 
     def options(self):
         items = (
-            [{"title": label(s), "value": key} for key, s in self._choices().items()] if CHECK else []
+            [
+                {"title": label(s), "value": key, **recovery.artwork(s)}
+                for key, s in self._choices().items()
+            ]
+            if CHECK
+            else []
         )
         return JSONResponse(
             {
@@ -318,6 +323,12 @@ class SeriesGuard(_PluginBase):
                 watches.append(
                     {
                         "title": label(sub),
+                        "id": sub.id,
+                        "name": sub.name,
+                        "season": sub.season,
+                        "year": field(sub, "year"),
+                        "pinned": token in self._pinned,
+                        **recovery.artwork(sub),
                         "since": record["since"],
                         "total": record["total"],
                         "reason": self._reason(record),
@@ -325,23 +336,35 @@ class SeriesGuard(_PluginBase):
                 )
         with self._lock:
             snapshot = self.get_data("scan")
-            if snapshot:
-                snapshot = {
-                    **snapshot,
-                    "rows": [{k: v for k, v in row.items() if k != "stamp"} for row in snapshot["rows"]],
-                }
-            return JSONResponse(
-                {
-                    "enabled": self._enabled,
-                    "daily": self._daily,
-                    "auto": self._auto,
-                    "days": self._days,
-                    "scope": self._scope,
-                    "warning": UNSUPPORTED if not CHECK else self._error,
-                    "scan": snapshot,
-                    "report": self.get_data("report"),
-                    "progress": self._progress,
-                    "watches": sorted(watches, key=lambda r: r["since"], reverse=True),
-                },
-                headers={"Cache-Control": "no-store"},
-            )
+            report = self.get_data("report")
+            progress = dict(self._progress)
+        if snapshot:
+            snapshot = {
+                **snapshot,
+                "rows": [{k: v for k, v in row.items() if k != "stamp"} for row in snapshot["rows"]],
+            }
+        if report:
+            report = {**report, "rows": [dict(row) for row in report["rows"]]}
+        legacy = [
+            row for data in (snapshot, report) if data for row in data["rows"] if "poster" not in row
+        ]
+        if legacy:
+            try:
+                recovery.fill_old_artwork(self._store(), legacy)
+            except Exception as exc:  # noqa: BLE001 - 旧版快照无图也可正常操作
+                logger.warning(f"连载保护读取历史图片失败：{type(exc).__name__}")
+        return JSONResponse(
+            {
+                "enabled": self._enabled,
+                "daily": self._daily,
+                "auto": self._auto,
+                "days": self._days,
+                "scope": self._scope,
+                "warning": UNSUPPORTED if not CHECK else self._error,
+                "scan": snapshot,
+                "report": report,
+                "progress": progress,
+                "watches": sorted(watches, key=lambda r: r["since"], reverse=True),
+            },
+            headers={"Cache-Control": "no-store"},
+        )

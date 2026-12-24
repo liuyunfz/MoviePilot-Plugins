@@ -1,5 +1,8 @@
 <script setup>
 import { onMounted, ref } from "vue";
+import GuardHeader from "./GuardHeader.vue";
+import GuardIcon from "./GuardIcon.vue";
+import SubscriptionPicker from "./SubscriptionPicker.vue";
 const props = defineProps(["api", "initialConfig"]);
 const emit = defineEmits(["close", "switch", "save"]);
 const form = ref({
@@ -26,30 +29,25 @@ onMounted(async () => {
 
 <template>
   <div class="pa-4">
-    <header class="d-flex align-center ga-2 mb-3">
-      <h3>连载订阅保护</h3>
-      <VSpacer />
-      <VBtn size="small" variant="text" @click="emit('switch')">历史恢复</VBtn>
-      <VBtn
-        icon
-        size="small"
-        variant="text"
-        aria-label="关闭"
-        @click="emit('close')"
-        ><span style="font-size: 22px">×</span></VBtn
-      >
-    </header>
+    <GuardHeader
+      class="mb-3"
+      config
+      @switch="emit('switch')"
+      @close="emit('close')"
+    />
     <VAlert v-if="error" type="warning">{{ error }}</VAlert>
     <VProgressLinear v-else-if="!options" indeterminate />
     <template v-else>
       <VSwitch
+        class="enable mb-4"
         v-model="form.enabled"
         color="primary"
-        label="启用插件"
+        inset
+        label="启用连载订阅保护"
         hide-details
       />
-      <VCard variant="outlined" class="pa-4 mb-4">
-        <h4>追平后暂缓完成</h4>
+      <section class="settings">
+        <h4><GuardIcon name="shield" />追平后暂缓完成</h4>
         <VSwitch
           v-model="form.auto"
           color="primary"
@@ -60,40 +58,32 @@ onMounted(async () => {
           关闭后仅保护长期保留名单中的剧集。特别篇、洗版和手动总集数订阅除外。
         </p>
         <VSelect
+          variant="outlined"
+          persistent-hint
+          density="comfortable"
           v-model="form.days"
           label="观察期"
           :items="options.periods.map((n) => ({ title: n + ' 天', value: n }))"
           :disabled="!form.auto"
           hint="每次追平新集数后重新计时，确认完结时提前放行。"
-          persistent-hint
           class="mb-4"
         />
-        <VAutocomplete
+        <SubscriptionPicker
           v-model="form.pinned"
           label="长期保留"
           :items="options.items"
-          chips
-          closable-chips
-          multiple
-          clearable
           hint="即使标注完结也保留，适合长期停播或不定期更新的剧集。"
-          persistent-hint
           class="mb-4"
         />
-        <VAutocomplete
+        <SubscriptionPicker
           v-model="form.excluded"
           label="排除订阅"
           :items="options.items"
-          chips
-          closable-chips
-          multiple
-          clearable
           hint="优先于长期保留，交由 MoviePilot 判断完成。"
-          persistent-hint
         />
-      </VCard>
-      <VCard variant="outlined" class="pa-4 mb-4">
-        <h4>扫描订阅历史</h4>
+      </section>
+      <section class="settings">
+        <h4><GuardIcon name="scan" />扫描订阅历史</h4>
         <VSwitch
           v-model="form.daily"
           color="primary"
@@ -105,6 +95,9 @@ onMounted(async () => {
           秒开始扫描。本季集数增加、已有后续集预告，或近期反复追平且仍标为连载时会列为候选。需在「历史恢复」中勾选并确认。
         </p>
         <VSelect
+          variant="outlined"
+          persistent-hint
+          density="comfortable"
           v-model="form.scope"
           label="按订阅完成时间筛选"
           :items="
@@ -114,12 +107,42 @@ onMounted(async () => {
             }))
           "
           hint="手动扫描也使用此范围。历史较多时，缩小范围可减少数据源请求。"
-          persistent-hint
         />
-      </VCard>
+      </section>
       <div class="d-flex justify-end">
-        <VBtn color="primary" @click="emit('save', { ...form })">保存设置</VBtn>
+        <VBtn
+          color="primary"
+          variant="flat"
+          rounded="lg"
+          @click="emit('save', { ...form })"
+          >保存设置</VBtn
+        >
       </div>
     </template>
   </div>
 </template>
+<style scoped>
+.enable {
+  border-radius: 12px;
+  background: rgba(var(--v-theme-primary), 0.07);
+  padding: 0 16px;
+}
+.settings {
+  border: 1px solid rgba(var(--v-theme-on-surface), 0.14);
+  border-radius: 14px;
+  padding: 17px;
+  margin-bottom: 16px;
+}
+.settings h4 {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 16px;
+}
+.settings h4 svg {
+  color: rgb(var(--v-theme-primary));
+}
+.settings p {
+  color: rgba(var(--v-theme-on-surface), 0.72);
+}
+</style>

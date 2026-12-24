@@ -36,6 +36,27 @@ PREFERENCES = (
 )
 
 
+def artwork(row, media=None):
+    """复用 MP 识别结果及订阅中的图片地址，图片缺失不影响扫描和恢复。"""
+    result = {}
+    for kind in ("poster", "backdrop"):
+        getter = field(media, f"get_{kind}_image")
+        try:
+            url = getter() if callable(getter) else None
+        except Exception:  # noqa: BLE001 - 第三方媒体提供者的图片方法可能失败
+            url = None
+        choices = (url, field(media, f"{kind}_path"), field(row, kind))
+        result[kind] = next(
+            (
+                v.strip()
+                for v in choices
+                if isinstance(v, str) and v.strip().startswith(("https://", "http://", "/"))
+            ),
+            None,
+        )
+    return result
+
+
 def _owner(row):
     return field(row, "owner_identity") or row.username or ""
 
@@ -117,6 +138,20 @@ class HistoryStore:
         with self.factory() as db:
             return db.scalars(query).all()
 
+    def old_artwork(self, ids):
+        # 旧版快照没有图，只按历史 ID 分批取本地图片，不再执行媒体识别。
+        from app.db.models.subscribehistory import SubscribeHistory as History
+
+        result = {}
+        with self.factory() as db:
+            for offset in range(0, len(ids), 400):
+                batch = ids[offset : offset + 400]
+                query = self._query(History, None).where(History.id.in_(batch))
+                for row in db.scalars(query):
+                    source, mid = self.identity(row)
+                    result[row.id] = (row.name, row.season, str(source), str(mid), artwork(row))
+        return result
+
     def active(self, target=None):
         from app.db.models.subscribe import Subscribe
 
@@ -184,11 +219,12 @@ class HistoryStore:
         ]
         return sha256(json.dumps(data, sort_keys=True, default=str).encode()).hexdigest()
 
-    def preview(self, row, current, reason=None):
+    def preview(self, row, current, reason=None, media=None):
         source, mid, *_ = self.target(row)
         return {
             "id": row.id,
             "stamp": self.stamp(row),
+            **artwork(row, media),
             "name": row.name,
             "year": row.year,
             "season": row.season,
@@ -241,6 +277,21 @@ class HistoryStore:
         return "已恢复", f"订阅 #{sid}，从第 {options['start_episode']} 集继续"
 
 
+def fill_old_artwork(store, rows):
+    """兼容升级前的扫描和恢复结果，避免历史主键复用时给同名异季配错图。"""
+    art = store.old_artwork(list({row["id"] for row in rows}))
+    for row in rows:
+        info = art.get(row["id"])
+        if not info:
+            continue
+        name, season, source, mid, images = info
+        if (row["name"], row["season"]) != (name, season):
+            continue
+        if "media_id" in row and (row["source"], row["media_id"]) != (source, mid):
+            continue
+        row.update(images)
+
+
 def selection(snapshot, body):
     ids = body.get("ids")
     if not snapshot or not snapshot.get("revision") or snapshot["revision"] != body.get("revision"):
@@ -280,7 +331,7 @@ def scan(store, days, tz, stopped, progress, logger):
             if total == row.total_episode:
                 reason = waiting_reason(row, media, trails.get(row.id, []), now.date())
             if total > row.total_episode or reason:
-                result["rows"].append(store.preview(row, total, reason))
+                result["rows"].append(store.preview(row, total, reason, media))
         except Exception as exc:  # noqa: BLE001 - 数据源异常只影响当前条目
             result["failed"] += 1
             logger.warning(f"连载保护未能核对历史 #{row.id}（{row.name}），{type(exc).__name__}")
@@ -305,6 +356,8 @@ def restore_batch(store, chosen, stopped, progress, logger, tz=None):
             {
                 "id": item["id"],
                 "name": item["name"],
+                "year": item.get("year"),
+                **artwork(item),
                 "season": item["season"],
                 "status": status,
                 "detail": detail,

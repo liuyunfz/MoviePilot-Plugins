@@ -500,3 +500,47 @@ def test_refresh_waiting_evidence_and_expired_wait(store):
     store.recognize.side_effect = lambda r: media_for(r, count=20, status="Ended")
     (candidate,) = scan(store)["rows"]
     assert not candidate["waiting"] and candidate["current"] == 20
+
+
+def test_media_artwork_fallback_and_restore_report(store):
+    row = store.records.return_value[0]
+    row.poster = "https://example.org/old.jpg"
+    row.backdrop = "/cached/wide.jpg"
+    before = store.stamp(row)
+    media = media_for(
+        row,
+        get_poster_image=lambda: "https://example.org/current.jpg",
+        get_backdrop_image=Mock(side_effect=RuntimeError("no image")),
+    )
+    store.recognize.side_effect = lambda r: media
+    result = scan(store)
+    assert result["failed"] == 0
+    (item,) = result["rows"]
+    assert item["poster"] == "https://example.org/current.jpg"
+    assert item["backdrop"] == row.backdrop
+    row.poster = "/recent.jpg"
+    assert store.stamp(row) == before
+    (report,) = mod.recovery.restore_batch(store, [item], store.stopped, Mock(), mod.logger)
+    assert report["status"] == "已恢复"
+    assert report["poster"] == item["poster"] and report["year"] == row.year
+    assert "poster" not in store.add.call_args.args[2]
+    assert mod.recovery.artwork(row, NS(poster_path="file:///local"))["poster"] == row.poster
+    assert mod.recovery.artwork(series()) == {"poster": None, "backdrop": None}
+
+
+def test_legacy_artwork_rejects_reused_history_ids():
+    store = Mock()
+    store.old_artwork.return_value = {
+        3: ("剧集", 1, "themoviedb", "345", {"poster": "/test.jpg", "backdrop": None})
+    }
+    base = {"id": 3, "name": "剧集", "season": 1}
+    rows = [
+        base.copy(),
+        dict(base, season=2),
+        dict(base, name="其他"),
+        dict(base, source="themoviedb", media_id="123"),
+    ]
+    mod.recovery.fill_old_artwork(store, rows)
+    store.old_artwork.assert_called_once_with([3])
+    assert rows[0]["poster"] == "/test.jpg"
+    assert all("poster" not in item for item in rows[1:])

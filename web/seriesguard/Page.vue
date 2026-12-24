@@ -1,5 +1,9 @@
 <script setup>
 import { computed, onMounted, onUnmounted, ref } from "vue";
+import GuardHeader from "./GuardHeader.vue";
+import GuardIcon from "./GuardIcon.vue";
+import SeriesCard from "./SeriesCard.vue";
+import Poster from "./Poster.vue";
 const props = defineProps(["api"]);
 const emit = defineEmits(["close", "switch"]);
 const path = "plugin/SeriesGuard/";
@@ -39,8 +43,24 @@ const all = computed(
     matches.value.length > 0 &&
     matches.value.every((r) => selected.value.includes(r.id)),
 );
+const pageSize = 12;
+const noEvidence = computed(() => {
+  const scan = state.value?.scan;
+  return scan
+    ? Math.max(
+        0,
+        scan.checked - scan.failed - (scan.matched ?? candidates.value.length),
+      )
+    : 0;
+});
+function toggle(id) {
+  if (busy.value) return;
+  selected.value = selected.value.includes(id)
+    ? selected.value.filter((value) => value !== id)
+    : [...selected.value, id];
+}
 const visible = computed(() =>
-  matches.value.slice((page.value - 1) * 10, page.value * 10),
+  matches.value.slice((page.value - 1) * pageSize, page.value * pageSize),
 );
 const scope = (n) => (n ? "近 " + n + " 天" : "全部历史");
 let timer,
@@ -90,7 +110,7 @@ async function read() {
       showGroup(!waiting.value);
     page.value = Math.min(
       page.value,
-      Math.max(1, Math.ceil(matches.value.length / 10)),
+      Math.max(1, Math.ceil(matches.value.length / pageSize)),
     );
   } catch (e) {
     problem(e);
@@ -128,23 +148,13 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div class="series-guard pa-4">
-    <header class="d-flex align-center ga-2">
-      <h3>连载订阅保护</h3>
-      <VSpacer />
-      <VBtn size="small" variant="text" :disabled="busy" @click="read"
-        >刷新</VBtn
-      >
-      <VBtn size="small" variant="text" @click="emit('switch')">设置</VBtn>
-      <VBtn
-        icon
-        size="small"
-        variant="text"
-        aria-label="关闭"
-        @click="emit('close')"
-        ><span style="font-size: 22px">×</span></VBtn
-      >
-    </header>
+  <div class="series-guard">
+    <GuardHeader
+      :busy="busy"
+      @refresh="read"
+      @switch="emit('switch')"
+      @close="emit('close')"
+    />
     <VAlert v-if="error" type="error" class="my-3" variant="tonal"
       >{{ error }}
       <VBtn
@@ -159,10 +169,20 @@ onUnmounted(() => {
     >
     <VProgressLinear v-if="!state && !error" indeterminate />
     <template v-if="state">
-      <VTabs v-model="tab" color="primary" density="compact" class="mb-4">
-        <VTab value="scan">历史恢复</VTab><VTab value="report">恢复结果</VTab
-        ><VTab value="watch">保护记录</VTab>
-      </VTabs>
+      <nav class="tabs" aria-label="插件页面">
+        <button
+          v-for="[key, label, icon] in [
+            ['scan', '历史恢复', 'history'],
+            ['report', '恢复结果', 'list'],
+            ['watch', '保护记录', 'shield'],
+          ]"
+          :key="key"
+          :aria-current="tab === key ? 'page' : undefined"
+          @click="tab = key"
+        >
+          <GuardIcon :name="icon" :size="17" />{{ label }}
+        </button>
+      </nav>
       <VAlert
         v-if="state.warning || !state.enabled"
         type="warning"
@@ -183,203 +203,197 @@ onUnmounted(() => {
         />
       </div>
       <template v-if="tab === 'scan'">
-        <div class="bar">
+        <div class="scan-bar">
           <div>
-            <h3>历史候选 · {{ candidates.length }}</h3>
-            <div class="text-caption text-medium-emphasis">
-              {{ scope(state.scope) }} ·
-              {{ state.daily ? "每日 04:10 自动扫描" : "手动扫描" }}
+            <h4>
+              {{ scope(state.scope)
+              }}<span class="schedule">{{
+                state.daily ? "每日 04:10 自动扫描" : "手动扫描"
+              }}</span>
+            </h4>
+            <div class="secondary" v-if="state.scan">
+              {{ state.scan.date
+              }}<template
+                v-if="
+                  state.scan.days != null && state.scan.days !== state.scope
+                "
+              >
+                · {{ scope(state.scan.days) }}</template
+              >
+              · 已核对 {{ state.scan.checked }} 条
+              <template v-if="state.scan.version">
+                · {{ noEvidence }} 条证据不足</template
+              >
+              <template v-if="state.scan.failed">
+                · {{ state.scan.failed }} 条未核实，请查看日志</template
+              >
             </div>
+            <div v-else class="secondary">尚未完成扫描</div>
           </div>
           <VBtn
+            variant="flat"
             color="primary"
-            variant="tonal"
+            rounded="lg"
             :disabled="busy || !state.enabled"
             @click="submit('scan')"
-            >立即扫描</VBtn
+            ><GuardIcon name="scan" class="me-2" />立即扫描</VBtn
           >
         </div>
-        <div class="text-body-2 mt-3 mb-4">
-          <template v-if="state.scan">
-            {{ state.scan.date }} 核对{{ scope(state.scan.days) }}中的
-            {{ state.scan.checked }} 条订阅<span v-if="state.scan.failed"
-              >，{{ state.scan.failed }} 条未核实，可查看日志</span
-            >。
-          </template>
-          <template v-else>尚未完成扫描。可随时刷新查看进度。</template>
-          <template v-if="state.scan && !state.scan.version"
-            >上次结果未检查连载迹象，请重新扫描。</template
-          >
-          <template v-else-if="state.scan">
-            {{
-              Math.max(
-                0,
-                state.scan.checked -
-                  state.scan.failed -
-                  (state.scan.matched ?? candidates.length),
-              )
-            }}
-            条证据不足。
-          </template>
-        </div>
-        <div v-if="candidates.length" class="d-flex flex-wrap ga-2 mb-3">
-          <VBtn
-            v-for="group in [false, true]"
-            :key="String(group)"
-            size="small"
-            :variant="waiting === group ? 'flat' : 'outlined'"
-            color="primary"
-            :aria-pressed="waiting === group"
-            :disabled="busy"
-            @click="showGroup(group)"
-          >
-            {{ group ? "疑似仍在连载" : "已有新增集数" }} ({{
-              group ? pending.length : added.length
-            }})
-          </VBtn>
-        </div>
-        <VAlert
-          v-if="waiting && rows.length"
-          type="warning"
-          variant="tonal"
-          density="compact"
-          class="mb-3 text-body-2"
-          :icon="false"
-        >
-          <span class="text-high-emphasis"
-            >集数尚未增加。确认后从下一集开始追更。请核实节目仍在更新。</span
-          >
-          <template v-if="!state.auto"
-            >当前未开启自动保护，MP 可能再次完成该订阅。</template
-          >
-        </VAlert>
-        <p v-else-if="rows.length" class="mb-3 text-body-2">
-          仅恢复本季新增集数。若当时有意只订部分集数，请勿勾选。
+        <p v-if="state.scan && !state.scan.version" class="tip">
+          上次结果未检查连载迹象，请重新扫描。
         </p>
-        <template v-if="rows.length">
-          <VTextField
-            v-model="search"
-            density="compact"
-            label="搜索剧名、用户或媒体 ID"
-            clearable
-            hide-details
-            @update:model-value="
-              search = $event || '';
-              page = 1;
-            "
-          />
-          <div class="bar mt-2">
-            <label class="select-all"
-              ><input
-                type="checkbox"
-                :checked="all"
-                :disabled="busy || !matches.length"
-                @change="toggleAll"
-              />全选匹配项 ({{ matches.length }})</label
-            >
-            <VBtn
-              color="primary"
-              :disabled="busy || !state.enabled || !chosen.length"
-              @click="confirming = true"
-              >恢复所选 ({{ chosen.length }})</VBtn
-            >
-          </div>
-          <div class="text-caption text-medium-emphasis" v-if="selected.length">
-            跨页保留选择 · <button @click="selected = []">清空选择</button>
-          </div>
-          <label
-            v-for="r in visible"
-            :key="r.id"
-            class="candidate"
-            :class="{ chosen: selected.includes(r.id) }"
-          >
-            <input
-              type="checkbox"
-              v-model="selected"
-              :value="r.id"
-              :disabled="busy"
-              :aria-label="r.name + ' 第 ' + r.season + ' 季'"
-            />
-            <div class="detail">
-              <strong
-                >{{ r.name }} {{ r.year ? "(" + r.year + ")" : "" }} · 第
-                {{ r.season }} 季</strong
+        <template v-if="candidates.length">
+          <div class="filters">
+            <div class="groups">
+              <button
+                v-for="group in [false, true]"
+                :key="String(group)"
+                :aria-pressed="waiting === group"
+                :disabled="busy"
+                @click="showGroup(group)"
               >
-              <div class="text-caption text-medium-emphasis">
-                {{ r.date?.slice(0, 10) || "日期未知" }} 完成 ·
-                {{ r.user || "未绑定用户" }} ·
-                {{ r.source === "themoviedb" ? "TMDB" : r.source }} #{{
-                  r.media_id
-                }}
-                {{ r.group ? "· 剧集组 " + r.group : "" }}
-              </div>
-              <div v-if="r.waiting" class="text-caption mt-1">
-                {{ r.reason }}
-              </div>
+                {{ group ? "疑似仍在连载" : "已有新增集数" }}
+                <b>{{ group ? pending.length : added.length }}</b>
+              </button>
             </div>
-            <div class="counts">
-              <strong v-if="r.waiting">已追平 {{ r.old }} 集</strong>
-              <strong v-else>{{ r.old }} → {{ r.current }} 集</strong>
-              <div class="text-caption">
-                {{
-                  r.waiting
-                    ? "等待第 " + (r.old + 1) + " 集"
-                    : "从第 " + (r.old + 1) + " 集续订"
-                }}
-              </div>
+            <label v-if="rows.length" class="search">
+              <GuardIcon name="search" />
+              <input
+                type="search"
+                placeholder="搜索剧名、用户或媒体 ID"
+                aria-label="搜索剧名、用户或媒体 ID"
+                v-model="search"
+                @input="page = 1"
+              />
+            </label>
+          </div>
+          <template v-if="rows.length">
+            <p class="tip" v-if="waiting">
+              集数尚未增加，请先核实连载情况。确认恢复后会等待下一集。<strong
+                v-if="!state.auto"
+                >自动保护已关闭，MP 可能再次完成该订阅。</strong
+              >
+            </p>
+            <p class="tip" v-else>
+              仅追更本季新增的集数。若之前有意只订部分集数，请勿勾选。
+            </p>
+            <div class="actions">
+              <label class="select-all"
+                ><input
+                  type="checkbox"
+                  :checked="all"
+                  :indeterminate="
+                    !all && matches.some((r) => selected.includes(r.id))
+                  "
+                  :disabled="busy || !matches.length"
+                  @change="toggleAll"
+                />全选匹配项 ({{ matches.length }})</label
+              >
+              <button
+                v-if="selected.length"
+                class="clear"
+                :disabled="busy"
+                @click="selected = []"
+              >
+                清空选择
+              </button>
+              <VBtn
+                color="primary"
+                variant="tonal"
+                rounded="lg"
+                :disabled="busy || !state.enabled || !chosen.length"
+                @click="confirming = true"
+                >恢复所选 ({{ chosen.length }})</VBtn
+              >
             </div>
-          </label>
-          <VPagination
-            v-if="matches.length > 10"
-            v-model="page"
-            :length="Math.ceil(matches.length / 10)"
-            :total-visible="5"
-            density="compact"
-            class="mt-3"
-          />
-          <p v-if="!matches.length" class="empty">没有匹配的记录</p>
+            <div class="series-grid">
+              <SeriesCard
+                v-for="r in visible"
+                :key="r.id"
+                mode="scan"
+                :row="r"
+                :selected="selected.includes(r.id)"
+                :disabled="busy"
+                :single="matches.length === 1"
+                @toggle="toggle(r.id)"
+              />
+            </div>
+            <VPagination
+              v-if="matches.length > pageSize"
+              v-model="page"
+              :length="Math.ceil(matches.length / pageSize)"
+              :total-visible="5"
+              density="compact"
+              class="mt-4"
+            />
+            <p v-if="!matches.length" class="empty">没有匹配的记录</p>
+          </template>
+          <p v-else class="empty">此分类暂无候选</p>
         </template>
-        <div v-else-if="!busy && state.scan" class="empty">
-          {{ candidates.length ? "此分类暂无候选" : "当前没有待恢复的订阅" }}
+        <div v-else-if="!busy" class="empty">
+          <GuardIcon name="history" :size="34" />
+          <strong>{{
+            state.scan ? "当前没有待恢复的订阅" : "扫描已完成的剧集订阅"
+          }}</strong>
+          {{
+            state.scan
+              ? "有新增集数或连载迹象时，候选将显示在这里。"
+              : "扫描仅生成候选列表，勾选并确认后才会恢复订阅。"
+          }}
         </div>
       </template>
       <template v-else-if="tab === 'report'">
         <template v-if="state.report">
-          <h4>上次恢复 · {{ state.report.date }}</h4>
-          <div class="result" v-for="r in state.report.rows" :key="r.id">
-            <VChip
-              size="small"
-              :color="
-                r.status === '已恢复'
-                  ? 'success'
-                  : r.status === '跳过'
-                    ? 'warning'
-                    : 'error'
-              "
-              >{{ r.status }}</VChip
-            >
-            <div class="detail">
-              <strong>{{ r.name }} · 第 {{ r.season }} 季</strong>
-              <div class="text-body-2">{{ r.detail }}</div>
-            </div>
+          <h4>
+            上次恢复<span class="schedule">{{ state.report.date }}</span>
+          </h4>
+          <div class="secondary mb-4">
+            {{
+              ["已恢复", "跳过", "失败"]
+                .map(
+                  (status) =>
+                    status +
+                    " " +
+                    state.report.rows.filter((row) => row.status === status)
+                      .length,
+                )
+                .join(" · ")
+            }}
+          </div>
+          <div class="series-grid">
+            <SeriesCard
+              v-for="r in state.report.rows"
+              :key="r.id"
+              :row="r"
+              mode="report"
+              :single="state.report.rows.length === 1"
+            />
           </div>
         </template>
-        <p v-else-if="!busy" class="empty">尚未执行恢复</p>
+        <div v-else-if="!busy" class="empty">
+          <GuardIcon name="list" :size="34" /><strong>尚未执行恢复</strong
+          >在历史恢复中勾选剧集并确认后，可在此查看每部剧的恢复结果。
+        </div>
       </template>
       <template v-else>
-        <p class="text-body-2 mb-2">
-          显示上次暂缓完成的判断。观察期结束后由 MP 下次检查决定是否完成。
+        <h4>暂缓完成 · {{ state.watches.length }}</h4>
+        <p class="secondary mb-4">
+          观察期结束后由 MP 下次检查决定是否完成。长期保留的订阅需手动移出名单。
         </p>
-        <div class="result" v-for="r in state.watches" :key="r.title">
-          <div class="detail">
-            <strong>{{ r.title }}</strong>
-            <div class="text-body-2">
-              {{ new Date(r.since * 1000).toLocaleDateString() }} 追平
-              {{ r.total }} 集 · {{ r.reason }}
-            </div>
-          </div>
+        <div class="series-grid">
+          <SeriesCard
+            v-for="r in state.watches"
+            :key="r.title"
+            :row="r"
+            mode="watch"
+            :single="state.watches.length === 1"
+          />
         </div>
-        <p v-if="!state.watches.length" class="empty">暂无暂缓完成的订阅</p>
+        <div v-if="!state.watches.length" class="empty">
+          <GuardIcon name="shield" :size="34" /><strong
+            >暂无暂缓完成的订阅</strong
+          >
+        </div>
       </template>
       <VDialog v-model="confirming" max-width="480">
         <VCard class="pa-5">
@@ -399,14 +413,19 @@ onUnmounted(() => {
             MoviePilot 可能自动搜索并下载新增集数。
           </p>
           <div style="max-height: 40vh; overflow: auto">
-            <div class="py-1" v-for="r in chosen" :key="r.id">
-              {{ r.name }} · 第 {{ r.season }} 季 ·
-              {{ r.user || "未绑定用户" }} ·
-              {{
-                waiting
-                  ? "等待第 " + (r.old + 1) + " 集"
-                  : "从第 " + (r.old + 1) + " 集开始"
-              }}
+            <div class="confirm-row" v-for="r in chosen" :key="r.id">
+              <Poster :row="r" style="width: 42px" />
+              <div>
+                <strong>{{ r.name }} · 第 {{ r.season }} 季</strong>
+                <div class="secondary">
+                  {{ r.user || "未绑定用户" }} ·
+                  {{
+                    waiting
+                      ? "等待第 " + (r.old + 1) + " 集"
+                      : "从第 " + (r.old + 1) + " 集开始"
+                  }}
+                </div>
+              </div>
             </div>
           </div>
           <div class="d-flex justify-end ga-2 mt-4">
@@ -425,71 +444,251 @@ onUnmounted(() => {
 </template>
 <style scoped>
 .series-guard {
+  padding: 22px 24px 26px;
+  container-type: inline-size;
   font-size: 14px;
+  --divider: rgba(var(--v-theme-on-surface), 0.13);
 }
-.bar,
-.candidate,
-.result {
+.tabs,
+.tabs button,
+.groups,
+.groups button,
+.filters,
+.scan-bar,
+.actions,
+.select-all,
+.search,
+.confirm-row {
   display: flex;
   align-items: center;
-  gap: 12px;
 }
-.bar {
-  justify-content: space-between;
-  flex-wrap: wrap;
+.tabs {
+  gap: 26px;
+  border-bottom: 1px solid var(--divider);
+  margin: 12px 0 20px;
 }
-.candidate,
-.result {
-  border-bottom: 1px solid rgba(var(--v-theme-on-surface), 0.1);
-  padding: 14px 4px;
-}
-.candidate {
+button {
+  color: inherit;
+  font: inherit;
   cursor: pointer;
 }
-.candidate:hover,
-.chosen {
-  background: rgba(var(--v-theme-primary), 0.06);
+button:disabled {
+  cursor: default;
 }
-.series-guard input[type="checkbox"] {
+.tabs button {
+  padding: 12px 3px;
+  gap: 7px;
+  border-bottom: 3px solid transparent;
+  color: rgba(var(--v-theme-on-surface), 0.72);
+}
+.tabs [aria-current] {
+  color: rgb(var(--v-theme-primary));
+  font-weight: 600;
+  border-color: currentColor;
+}
+.scan-bar,
+.filters,
+.actions {
+  gap: 12px;
+  justify-content: space-between;
+}
+.scan-bar {
+  margin-bottom: 20px;
+  align-items: flex-start;
+}
+h4 {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  font-size: 16px;
+  line-height: 1.5;
+}
+.schedule,
+.secondary,
+.tip,
+.empty {
+  color: rgba(var(--v-theme-on-surface), 0.68);
+  font-size: 13px;
+  font-weight: 400;
+  line-height: 1.6;
+}
+.schedule {
+  padding-left: 10px;
+  border-left: 1px solid var(--divider);
+  line-height: 1.2;
+}
+.secondary {
+  margin-top: 4px;
+}
+.filters {
+  flex-wrap: wrap;
+}
+.groups {
+  padding: 4px;
+  gap: 3px;
+  border-radius: 11px;
+  background: rgba(var(--v-theme-on-surface), 0.055);
+}
+.groups button {
+  border-radius: 8px;
+  justify-content: center;
+  gap: 7px;
+  padding: 6px 12px;
+  line-height: 1.5;
+}
+.groups b {
+  min-width: 21px;
+  padding: 0 5px;
+  font-size: 12px;
+  line-height: 20px;
+  border-radius: 6px;
+  background: rgba(var(--v-theme-on-surface), 0.075);
+}
+.groups [aria-pressed="true"] {
+  font-weight: 600;
+  background: rgb(var(--v-theme-surface));
+  color: rgb(var(--v-theme-primary));
+  box-shadow: 0 1px 4px rgba(10, 20, 35, 0.12);
+}
+.groups [aria-pressed="true"] b {
+  background: rgba(var(--v-theme-primary), 0.1);
+}
+.search {
+  flex: 1;
+  max-width: 370px;
+  min-width: 220px;
+  border: 1px solid var(--divider);
+  border-radius: 10px;
+  gap: 9px;
+  padding: 0 12px;
+  color: rgba(var(--v-theme-on-surface), 0.68);
+}
+.search:focus-within {
+  border-color: rgb(var(--v-theme-primary));
+}
+.search input {
+  height: 39px;
+  min-width: 0;
+  flex: 1;
+  outline: 0;
+  color: rgb(var(--v-theme-on-surface));
+  font: inherit;
+}
+.search input::placeholder {
+  color: rgba(var(--v-theme-on-surface), 0.6);
+}
+.tip {
+  margin: 10px 0;
+}
+.actions {
+  margin: 14px 0;
+  flex-wrap: wrap;
+}
+.select-all {
+  cursor: pointer;
+  gap: 8px;
+  min-height: 36px;
+}
+.select-all input {
   appearance: auto;
-  width: 18px;
-  height: 18px;
-  flex-shrink: 0;
-  margin: 0 6px;
+  width: 17px;
+  height: 17px;
   accent-color: rgb(var(--v-theme-primary));
   cursor: pointer;
 }
-.select-all {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  cursor: pointer;
-  min-height: 40px;
-}
-.detail {
-  min-width: 0;
-  overflow-wrap: anywhere;
-  flex: 1;
-}
-.counts {
-  text-align: right;
+.clear {
+  font-size: 13px;
   color: rgb(var(--v-theme-primary));
-  white-space: nowrap;
+}
+.actions :deep(.v-btn) {
+  margin-left: auto;
+}
+.series-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 338px), 1fr));
+  gap: 15px;
+}
+.confirm-row {
+  gap: 12px;
+  padding: 10px 0;
+  border-bottom: 1px solid rgba(var(--v-theme-on-surface), 0.1);
+  overflow-wrap: anywhere;
+  font-size: 14px;
 }
 .empty {
-  padding: 36px 0;
+  display: grid;
+  justify-items: center;
   text-align: center;
-  opacity: 0.7;
+  gap: 6px;
+  padding: 44px 14px;
 }
-@media (max-width: 480px) {
-  .candidate {
+.empty strong {
+  font-size: 16px;
+  color: rgb(var(--v-theme-on-surface));
+  margin: 7px 0 1px;
+}
+.empty svg {
+  color: rgb(var(--v-theme-primary));
+}
+@container (max-width: 600px) {
+  .tabs {
+    justify-content: space-between;
+    gap: 0;
+    margin: 6px 0 15px;
+  }
+  .tabs button {
+    padding: 11px 1px;
+    gap: 4px;
+  }
+  .scan-bar {
+    margin-bottom: 14px;
+  }
+  .groups,
+  .search {
+    width: 100%;
+    max-width: none;
+    min-width: 0;
+    flex: auto;
+  }
+  .groups button {
+    flex: 1;
+    padding: 6px 3px;
     gap: 5px;
   }
-  .bar {
-    gap: 6px;
+  .actions {
+    gap: 8px;
+    margin: 9px 0 13px;
   }
-  .counts {
+  .series-grid {
+    gap: 12px;
+  }
+  .secondary {
+    font-size: 12px;
+  }
+  .schedule {
+    font-size: 12px;
+  }
+}
+@container (max-width: 336px) {
+  .tabs svg {
+    display: none;
+  }
+  .actions .clear {
+    order: 3;
+    width: 100%;
+    text-align: left;
+  }
+  .groups button {
     font-size: 13px;
+  }
+  .actions :deep(.v-btn) {
+    padding-inline: 9px;
+  }
+}
+@media (max-width: 680px) {
+  .series-guard {
+    padding: 14px;
   }
 }
 </style>
