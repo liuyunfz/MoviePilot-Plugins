@@ -158,6 +158,12 @@ class HistoryStore:
                     result[row.id] = (row.name, row.season, str(source), str(mid), artwork(row))
         return result
 
+    def subscription(self, sid):
+        from app.db.models.subscribe import Subscribe
+
+        with self.factory() as db:
+            return db.get(Subscribe, sid)
+
     def active(self, target=None):
         from app.db.models.subscribe import Subscribe
 

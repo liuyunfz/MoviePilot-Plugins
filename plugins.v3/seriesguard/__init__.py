@@ -21,7 +21,7 @@ from app.schemas.types import ChainEventType, EventType, MediaType
 from fastapi import Depends, HTTPException
 from fastapi.responses import JSONResponse
 
-from . import recovery
+from . import ahead, recovery
 from .guard import PERIODS, decide, eligible, field, identity, label, number
 
 
@@ -48,6 +48,7 @@ def subscriptions():
 DEFAULTS = {
     "enabled": False,
     "auto": True,
+    "ahead": True,
     "days": 21,
     "pinned": [],
     "excluded": [],
@@ -56,6 +57,7 @@ DEFAULTS = {
 }
 TZ = ZoneInfo(settings.TZ)
 CHECK = getattr(ChainEventType, "SubscribeCompletionCheck", None)
+REFRESH = getattr(ChainEventType, "SubscribeEpisodesRefresh", None)
 UNSUPPORTED = "当前 MoviePilot 缺少 SubscribeCompletionCheck 事件，无法保护订阅。请升级主程序。"
 
 
@@ -63,7 +65,7 @@ class SeriesGuard(_PluginBase):
     plugin_name = "连载订阅保护"
     plugin_desc = "追平后暂缓完成，自动扫描订阅历史，勾选批量恢复漏追的剧集。"
     plugin_icon = "mediaplay.png"
-    plugin_version = "2.3.1"
+    plugin_version = "2.4.0"
     plugin_author = "liuyunfz"
     author_url = "https://github.com/liuyunfz"
     plugin_config_prefix = "seriesguard_"
@@ -85,6 +87,7 @@ class SeriesGuard(_PluginBase):
             self._scope = scope if scope in recovery.SCOPES else 0
             self._enabled = bool(config.get("enabled")) and CHECK is not None
             self._auto = config.get("auto", True)
+            self._ahead = bool(config.get("ahead", True)) and REFRESH is not None
             days = number(config.get("days"))
             self._days = days if days in PERIODS else 21
             self._pinned = set(config.get("pinned") or [])
@@ -230,6 +233,13 @@ class SeriesGuard(_PluginBase):
                 if not stopped.is_set():
                     self._progress = {}
 
+    @eventmanager.register([REFRESH] if REFRESH is not None else [])
+    def refresh_episodes(self, event):
+        try:
+            ahead.refresh(self, event.event_data, time.time(), TZ, MediaType.TV.value)
+        except Exception as exc:  # noqa: BLE001 - 推算失败不干扰 MP 原生搜索
+            logger.warning(f"连载订阅保护未能预留下一批集数，沿用 MP 判断：{type(exc).__name__}")
+
     @eventmanager.register([CHECK] if CHECK is not None else [])
     def check_completion(self, event):
         data = event.event_data
@@ -249,6 +259,7 @@ class SeriesGuard(_PluginBase):
                 record = decide(sub, data.mediainfo, old, time.time(), self._days, pinned, TZ)
                 if not record:
                     return
+                ahead.remember(record, old)
                 record["token"] = token
                 if record != old:
                     self.save_data(key, record)
@@ -298,6 +309,7 @@ class SeriesGuard(_PluginBase):
                 "items": items,
                 "periods": PERIODS,
                 "scopes": recovery.SCOPES,
+                "supports_ahead": REFRESH is not None,
                 "warning": "" if CHECK else UNSUPPORTED,
             },
             headers={"Cache-Control": "no-store"},
@@ -331,6 +343,11 @@ class SeriesGuard(_PluginBase):
                         **recovery.artwork(sub),
                         "since": record["since"],
                         "total": record["total"],
+                        "target": sub.total_episode
+                        if self._ahead
+                        and sub.state in ("R", "N")
+                        and sub.total_episode == (record.get("ahead") or {}).get("target")
+                        else None,
                         "reason": self._reason(record),
                     }
                 )
@@ -363,6 +380,7 @@ class SeriesGuard(_PluginBase):
                 "enabled": self._enabled,
                 "daily": self._daily,
                 "auto": self._auto,
+                "ahead": self._ahead,
                 "days": self._days,
                 "scope": self._scope,
                 "warning": UNSUPPORTED if not CHECK else self._error,

@@ -401,7 +401,7 @@ onUnmounted(() => {
           <p class="text-body-2 my-3">
             保留原历史，沿用历史中的站点和过滤规则。
             <template v-if="waiting">
-              这些剧集当前没有新增集数，恢复后等待下一集。
+              这些剧集的数据源暂未增加集数。
               {{
                 state.auto
                   ? "追平后按 " +
@@ -410,6 +410,9 @@ onUnmounted(() => {
                   : "自动保护已关闭，MP 可能再次完成该订阅。"
               }}
             </template>
+            <template v-if="state.auto && state.ahead"
+              >追平后会为下一批预留搜索集数。</template
+            >
             MoviePilot 可能自动搜索并下载新增集数。
           </p>
           <div style="max-height: 40vh; overflow: auto">

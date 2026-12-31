@@ -30,7 +30,11 @@ def load(supported=True):
             "app.core.event": {"eventmanager": NS(register=register)},
             "app.db.subscribe_oper": {"SubscribeOper": object},
             "app.schemas.types": {
-                "ChainEventType": NS(SubscribeCompletionCheck="check") if supported else NS(),
+                "ChainEventType": NS(
+                    SubscribeCompletionCheck="check", SubscribeEpisodesRefresh="refresh"
+                )
+                if supported
+                else NS(),
                 "EventType": NS(SubscribeComplete="done", SubscribeDeleted="delete"),
                 "MediaType": NS(TV=NS(value="电视剧")),
             },
@@ -198,6 +202,7 @@ def test_form_page_cleanup_and_id_reuse(plugin, monkeypatch):
     assert defaults == {
         "enabled": False,
         "auto": True,
+        "ahead": True,
         "days": 21,
         "pinned": [],
         "excluded": [],
@@ -235,7 +240,7 @@ def test_unsupported_backend_can_load():
 
 def test_both_packages_use_same_policy():
     root = Path(__file__).resolve().parents[1]
-    for file in ("guard.py", "recovery.py"):
+    for file in ("guard.py", "recovery.py", "ahead.py"):
         assert (root / "plugins/seriesguard" / file).read_bytes() == (
             root / "plugins.v3/seriesguard" / file
         ).read_bytes()
@@ -586,3 +591,142 @@ def test_restore_from_pre_card_snapshot_keeps_artwork(store):
     assert (report["poster"], report["backdrop"]) == ("/fresh.jpg", "/history-wide.jpg")
     assert old == original
     assert store.recognize.call_count == 2
+
+
+def prepare_ahead(plugin, store, sub=None):
+    sub = sub or series(total_episode=18, start_episode=19, lack_episode=0)
+    plugin._store = lambda: store
+    store.subscription = Mock(return_value=sub)
+    now = datetime.fromtimestamp(plugin.clock.now, mod.TZ)
+    store.records.return_value = [
+        series(id=i, total_episode=n, date=(now - timedelta(days=ago)).date().isoformat())
+        for i, (ago, n) in enumerate([(35, 10), (25, 12), (21, 14), (7, 18)])
+    ]
+    assert check(plugin, sub)
+    return sub
+
+
+def refresh(plugin, sub, count=18, **kwargs):
+    media = media_for(sub, count, status="Returning Series")
+    data = NS(
+        **{
+            "subscribe_id": sub.id,
+            "scene": "precheck",
+            "season": 1,
+            "current_total_episode": count,
+            "updated": False,
+            "total_episode": None,
+            "mediainfo": media,
+            "source": "other",
+            **kwargs,
+        }
+    )
+    events["refresh"](plugin, NS(event_data=data))
+    return data
+
+
+def test_search_one_batch_until_confirmed(plugin, store):
+    sub = prepare_ahead(plugin, store)
+    first = refresh(plugin, sub)
+    assert first.updated and first.total_episode == 20
+    assert sub.total_episode == 18 and first.mediainfo.seasons[1] == list(range(1, 19))
+    sub.total_episode, sub.lack_episode = 20, 2
+    original = deepcopy(plugin.data)
+    plugin.init_plugin({"enabled": True})
+    assert refresh(plugin, sub, scene="refresh").total_episode == 20
+    assert refresh(plugin, sub, count=19).total_episode == 20
+    assert plugin.data == original
+    store.records.assert_called_once()
+    assert not refresh(plugin, sub, count=20).updated
+    assert not refresh(plugin, sub, count=22).updated
+    plugin.clock.now += 7 * DAY
+    sub.note, sub.lack_episode = [19, 20], 0
+    assert check(plugin, sub)
+    assert refresh(plugin, sub).total_episode == 22
+    assert refresh(plugin, sub, count=20).total_episode == 22
+    assert plugin.data["watch:42"]["total"] == 20
+    plugin.clock.now += 21 * DAY
+    assert not refresh(plugin, sub).updated
+
+
+def test_fallback_and_learning_from_confirmations(plugin, store):
+    sub = prepare_ahead(plugin, store)
+    store.records.return_value = [
+        series(total_episode=16, username="someone"),
+        series(total_episode=12, tmdbid=813),
+    ]
+    assert refresh(plugin, sub).total_episode == 19
+    for total in (20, 22):
+        plugin.clock.now += 7 * DAY
+        sub.total_episode = total
+        assert check(plugin, sub)
+    assert refresh(plugin, sub, count=22).total_episode == 24
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"state": "S"},
+        {"state": "P"},
+        {"manual_total_episode": 1},
+        {"best_version": 1},
+        {"episode_group": "G"},
+        {"date": "2026-01-02"},
+        {"tmdbid": 111},
+        {"season": 2},
+        {"start_episode": 20},
+        {"type": "电影"},
+    ],
+)
+def test_skip_modified_or_ineligible_subscriptions(plugin, store, changes):
+    sub = prepare_ahead(plugin, store)
+    vars(sub).update(changes)
+    assert not refresh(plugin, sub).updated
+    store.records.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "details",
+    [
+        {"status": "Ended"},
+        {"status": "Canceled"},
+        {"next_episode_to_air": {"season_number": 2, "episode_number": 1}},
+        {"last_episode_to_air": {"season_number": 1, "episode_number": 18, "episode_type": "finale"}},
+        {"seasons": {1: list(range(2, 20))}},
+        {"tmdbid": 999},
+    ],
+)
+def test_no_projection_on_bad_data_or_finished_season(plugin, store, details):
+    sub = prepare_ahead(plugin, store)
+    assert not refresh(plugin, sub, mediainfo=media_for(sub, 18, **details)).updated
+
+
+def test_forecast_only_when_allowed(plugin, store):
+    sub = series(total_episode=18)
+    assert not refresh(plugin, sub).updated
+    prepare_ahead(plugin, store, sub)
+    for kwargs in ({"scene": "create"}, {"subscribe_id": None}, {"season": 2}, {"media_id": "777"}):
+        assert not refresh(plugin, sub, **kwargs).updated
+    other = refresh(plugin, sub, updated=True, total_episode=25)
+    assert other.source == "other" and other.total_episode == 25
+    token = mod.identity(sub)
+    for config in ({"ahead": False}, {"auto": False}, {"excluded": [token], "pinned": [token]}):
+        plugin.init_plugin({"enabled": True, **config})
+        assert not refresh(plugin, sub).updated
+    plugin.init_plugin({"enabled": True, "auto": False, "pinned": [token]})
+    assert refresh(plugin, sub).total_episode == 20
+    plugin.stop_service()
+    assert not refresh(plugin, sub).updated
+
+
+def test_future_schedule_and_one_episode_default(plugin, store):
+    sub = prepare_ahead(plugin, store)
+    store.records.return_value = []
+    media = media_for(
+        sub, 18, next_episode_to_air={"season_number": 1, "episode_number": 19, "air_date": "2026-02-01"}
+    )
+    assert check(plugin, sub, media)
+    assert not refresh(plugin, sub, mediainfo=media).updated
+    assert not refresh(plugin, sub).updated
+    plugin.clock.now += 31 * DAY
+    assert refresh(plugin, sub, mediainfo=media).total_episode == 19

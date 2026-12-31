@@ -22,7 +22,7 @@ def package(folder):
 
 
 if __name__ == "__main__":
-    for name in ("guard.py", "recovery.py"):
+    for name in ("guard.py", "recovery.py", "ahead.py"):
         copy2(V2 / name, V3 / name)
     assets = V3 / "dist/assets"
     if assets.exists():

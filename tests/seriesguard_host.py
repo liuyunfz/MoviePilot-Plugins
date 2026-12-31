@@ -310,11 +310,67 @@ def main():
         assert plugin.get_data(f"watch:{sub.id}")["total"] == 18
         plugin = load()
         assert check()
+        # 只模拟媒体库返回值，缺集计算、刷新事件和写回均使用宿主实现。
+        from app.chain.download import DownloadChain
+
+        if v3:
+            from app.schemas.media import build_media_key
+        else:
+            from app.utils.media import build_media_key
+
+        key = build_media_key("themoviedb", "800")
+        lookup = "_media_exists_with_server_cache" if v3 else "media_exists"
+        library = Mock(seasons={1: list(range(1, 19))})
+        with patch.object(DownloadChain, lookup, return_value=library):
+            exists, missing = chain.check_and_handle_existing_media(
+                subscribe=sub, meta=meta, mediainfo=media, mediakey=key
+            )
+            assert not exists and sorted(missing[key][1].episodes) == [19, 20], (exists, missing)
+            with SessionFactory() as session:
+                row = session.get(Subscribe, sub.id)
+                assert (row.total_episode, row.lack_episode, row.manual_total_episode) == (20, 2, 0)
+                sub = _project_subscription(row) if v3 else row
+            assert any(w["target"] == 20 for w in json.loads(plugin.view().body)["watches"])
+            library.seasons[1].append(19)
+            if v3:
+                from app.chain.subscribe.metadata import prepare_search_target
+
+                target = prepare_search_target(
+                    chain, sub, Mock(recognize_media=lambda **kw: media), lambda: None
+                )
+                assert target
+                missing = target.missing
+            else:
+                from app.chain.search import SearchChain
+
+                with (
+                    patch("app.chain.subscribe.datetime", wraps=datetime) as clock,
+                    patch.object(chain, "recognize_media", return_value=media),
+                    patch.object(SearchChain, "process", return_value=[]) as search,
+                ):
+                    clock.now.return_value = datetime.fromisoformat(sub.date) + timedelta(minutes=5)
+                    chain.search(sid=sub.id)
+                    search.assert_called_once()
+                    missing = search.call_args.kwargs["no_exists"]
+            assert missing[key][1].episodes == [20], missing
+            assert len(media.seasons[1]) == 18
+            with SessionFactory() as session:
+                row = session.get(Subscribe, sub.id)
+                assert row.lack_episode == 1
+                sub = _project_subscription(row) if v3 else row
+            # 关闭预留后交给 MP 回落，已入库第 19 集不能丢失。
+            plugin.init_plugin({"enabled": True, "ahead": False})
+            updated = chain._SubscribeChain__refresh_total_episode_before_completion(
+                subscribe=sub, mediainfo=media, meta=meta, mediakey=key
+            )
+            sub = updated or sub
+            assert sub.total_episode == 19, sub.total_episode
+            plugin.init_plugin({"enabled": True})
         media.seasons[1].extend([19, 20])
         chain._SubscribeChain__refresh_total_episode_before_completion(subscribe=sub, mediainfo=media)
         with SessionFactory() as session:
             row = session.get(Subscribe, sub.id)
-            assert (row.start_episode, row.total_episode, row.lack_episode) == (19, 20, 2)
+            assert (row.start_episode, row.total_episode, row.lack_episode) == (19, 20, 1)
             assert session.query(SubscribeHistory).count() == 7
         with patch.object(plugin.chain, "recognize_media", side_effect=recognize):
             plugin.scan_now()

@@ -108,7 +108,12 @@ const date = computed(() =>
         >
       </template>
       <template v-else-if="mode === 'watch'">
-        <span class="count">已追平 {{ row.total }} 集</span>
+        <span class="count"
+          >{{ row.target ? "上次追平" : "已追平" }} {{ row.total }} 集
+          <span v-if="row.target" class="next"
+            >临时搜至第 {{ row.target }} 集</span
+          >
+        </span>
         <span class="reason">{{ row.reason }}</span>
         <span class="meta foot">{{ date }} 追平</span>
       </template>

@@ -8,6 +8,7 @@ const emit = defineEmits(["close", "switch", "save"]);
 const form = ref({
   enabled: false,
   auto: true,
+  ahead: true,
   days: 21,
   pinned: [],
   excluded: [],
@@ -68,6 +69,18 @@ onMounted(async () => {
           hint="每次追平新集数后重新计时，确认完结时提前放行。"
           class="mb-4"
         />
+        <VSwitch
+          v-model="form.ahead"
+          :disabled="!options.supports_ahead"
+          color="primary"
+          label="追平后预留下一批搜索集数"
+          hide-details
+        />
+        <p v-if="options.supports_ahead" class="text-body-2 mb-4">
+          根据近期追平记录预留 1–4 集，记录不足时先搜 1 集。MP
+          会显示临时总集数，按原规则搜索和下载。手动总集数不变。
+        </p>
+        <p v-else class="text-body-2 mb-4">当前 MP 版本不支持调整搜索集数。</p>
         <SubscriptionPicker
           v-model="form.pinned"
           label="长期保留"
