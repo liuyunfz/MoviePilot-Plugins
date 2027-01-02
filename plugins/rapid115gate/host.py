@@ -12,12 +12,6 @@ from fastapi.encoders import jsonable_encoder
 from .gate import Hooks, Miss, Review, identity
 
 
-def get_pan(account):
-    from app.modules.filemanager.storages.u115 import U115Pan
-
-    return U115Pan()
-
-
 def snapshot(task):
     data = task.model_dump(mode="json", exclude={"meta", "mediainfo", "transfer_batch_id"})
     data["meta"] = jsonable_encoder(vars(task.meta))
@@ -222,7 +216,7 @@ class Host(Hooks):
 
     def mapping(self, storage):
         policy = self.gate.policy
-        if policy.scope:
+        if policy.scope or (policy.mount and storage == "local"):
             return policy.mapping(storage)
         return [str(policy.mount), str(policy.remote)]
 

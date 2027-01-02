@@ -170,12 +170,13 @@ def test_v3_durable_step(scene):
 
 def test_cd2_confirmation_and_restore(scene):
     mount = scene.path.parent / "mount"
-    scene.plugin.init_plugin({**scene.config, "mount": str(mount), "remote": "/Movies"})
-    scene.plugin._host.gate.get_pan = lambda account: scene.pan
-    scene.pan.get_item_strict.side_effect = [None, scene.target]
-    scene.pan._request_api.return_value = {"state": True, "data": {"status": 2, "file_id": "7"}}
+    scene.plugin.init_plugin({**scene.config, "mount": str(mount), "cd2_root": "/115open/Movies"})
+    cd2 = Mock()
+    scene.plugin._host.gate.cd2_transfer = cd2
     scene.local.schema.value = "local"
-    scene.local.get_item_strict.return_value = None
+    scene.local.get_item_strict.return_value = scene.target.model_copy(
+        update={"storage": "local", "path": str(mount / "movie.mkv"), "fileid": None}
+    )
     item, message = TransHandler._TransHandler__transfer_command(
         fileitem=scene.source,
         target_storage="local",
@@ -186,7 +187,8 @@ def test_cd2_confirmation_and_restore(scene):
     )
     assert item.storage == "local" and item.path == str(mount / "movie.mkv")
     assert item.fileid is None and not message
-    scene.pan.get_folder.assert_called_once_with(Path("/Movies"))
+    assert cd2.call_args.args[1] == Path("/115open/Movies/movie.mkv")
+    scene.pan._request_api.assert_not_called()
     scene.local.copy.assert_not_called()
     scene.plugin.init_plugin({"enabled": False})
     assert not scene.plugin.get_state()
@@ -202,30 +204,9 @@ def test_settings_and_queue_ui(scene):
             yield from walk(item.get("content", []))
 
     plugin = scene.plugin
-    if V3:
-        from app.application.storage import StorageHelper
-
-        if not hasattr(StorageHelper, "get_storage_id"):
-            form, defaults = plugin.get_form()
-            assert "account" not in defaults
-        else:
-            accounts = [
-                NS(type="u115", name="家庭盘", id="pan-1", config={"secret": "private-token"}),
-                NS(type="local", name="本地", id="local"),
-            ]
-            with patch.object(StorageHelper, "get_storagies", return_value=accounts):
-                form, defaults = plugin.get_form()
-            selector = next(n for n in walk(form) if n["props"].get("model") == "account")
-            assert selector["props"]["items"][-1] == {"title": "家庭盘", "value": "pan-1"}
-            assert "private-token" not in json.dumps(form)
-            with patch.object(StorageHelper, "get_storagies", side_effect=RuntimeError):
-                fallback, _ = plugin.get_form()
-            assert any(
-                n["component"] == "VTextField" and n["props"].get("model") == "account"
-                for n in walk(fallback)
-            )
-    else:
-        form, defaults = plugin.get_form()
+    form, defaults = plugin.get_form()
+    assert "account" not in defaults and "cloud_path" not in defaults
+    assert "cd2_root" in defaults
     assert {n["props"]["model"] for n in walk(form) if "model" in n["props"]} == set(defaults)
     assert defaults["limit"] == 10240
     plugin.init_plugin({**defaults, "enabled": True})
@@ -256,26 +237,6 @@ def test_settings_and_queue_ui(scene):
     state = json.dumps(plugin.get_page(), ensure_ascii=False)
     assert "pending.mkv" in state and "other.mkv" not in state and "第 2 次重试" in state
     assert "未命中秒传" in state
-
-
-@pytest.mark.skipif(not V3, reason="V3 storage API")
-def test_v3_cd2_selects_expected_account(scene):
-    from app.application.storage import StorageHelper
-    from app.plugins.rapid115gate.gate import Review
-
-    get_pan = scene.plugin._host.gate.get_pan
-    with patch("app.modules.filemanager.storages.u115.U115Pan") as constructor:
-        if hasattr(StorageHelper, "get_storage_id"):
-            config = NS(type="u115", id="second")
-            with patch.object(StorageHelper, "get_storage", return_value=config) as get:
-                assert get_pan("second") is constructor.return_value
-            get.assert_called_once_with("second")
-            constructor.assert_called_once_with("second")
-        else:
-            assert get_pan("") is constructor.return_value
-            with pytest.raises(Review):
-                get_pan("second")
-            constructor.assert_called_once_with()
 
 
 @pytest.mark.skipif(
@@ -353,17 +314,20 @@ def test_directory_picker_and_cd2_command(scene):
     assert defaults["scope"] == "manual"
     items = controls["scope"]["items"]
     assert len(items) == 5
-    assert controls["cloud_path"]["component"] == "VCombobox"
-    assert "/影视" in controls["cloud_path"]["items"]
+    assert controls["cd2_root"]["component"] == "VCombobox"
+    assert "/115open/媒体库" in controls["cd2_root"]["items"]
     assert "/mnt/cd2/115" in controls["mount"]["items"]
     assert "追剧" in items[1]["title"] and "/q_media" in items[1]["props"]["subtitle"]
     assert "token" not in str(form)
     selected = items[1]["value"]
-    assert selected["suggested"] == "/媒体库"
+    assert selected["target"] == "/115open/媒体库"
     assert selected["storage"] == "clouddrive"
     selected["source"] = str(scene.path.parent)
     scene.plugin.init_plugin({**scene.config, "scope": selected})
-    scene.plugin._host.gate.get_pan = lambda account: scene.pan
+    from app.plugins.rapid115gate.gate import Miss
+
+    cd2 = Mock(side_effect=Miss("已拦截普通上传"))
+    scene.plugin._host.gate.cd2_transfer = cd2
     target_oper = Mock()
     target_oper.schema.value = "clouddrive"
     target_path = Path("/115open/媒体库/电影/movie.mkv")
@@ -377,7 +341,8 @@ def test_directory_picker_and_cd2_command(scene):
     )
     assert not item and "已拦截普通上传" in message
     target_oper.upload.assert_not_called()
-    scene.pan.get_folder.assert_called_once_with(Path("/媒体库/电影"))
+    assert cd2.call_args.args[1] == target_path
+    scene.pan._request_api.assert_not_called()
 
 
 @pytest.mark.skipif(not V3, reason="V3 durable steps")
@@ -415,7 +380,7 @@ def test_v3_cd2_retry_scope_change(scene):
     with pytest.raises(ex._TransferRetryDeferred):
         runner._execute_attempt(step=step, execute=execute, observe=Mock())
     step.result = runner._command.defer.call_args.kwargs["evidence"]
-    scene.plugin.init_plugin({**config, "cloud_path": "/别处"})
+    scene.plugin.init_plugin({**config, "scope": {**scope, "target": "/115open/别处"}})
     with pytest.raises(ex._TransferManualReviewRequired):
         runner._execute_attempt(step=step, execute=execute, observe=Mock())
     execute.assert_called_once()

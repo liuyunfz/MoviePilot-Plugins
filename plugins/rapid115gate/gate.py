@@ -3,9 +3,11 @@
 import hashlib
 import random
 import re
+import sqlite3
 import stat
 import time
 from collections.abc import Callable
+from contextlib import closing
 from dataclasses import dataclass
 from functools import lru_cache
 from operator import eq
@@ -75,7 +77,6 @@ class Policy:
     cap: int
     mount: Path | None
     remote: Path | None
-    account: str
     scope: Scope | None
 
     @classmethod
@@ -89,13 +90,18 @@ class Policy:
             raw = (config.get("mount") or "").strip()
             if raw:
                 mount = absolute(raw)
-                root = absolute((config.get("remote") or "/").strip())
+                root = absolute(config["cd2_root"].strip()) if config.get("cd2_root") else None
         elif selection != "all":
             scope = Scope.read(selection, same_storage)
             if scope.kind == "cd2":
                 mount = scope.target
-                value = (config.get("cloud_path") or "").strip() or selection.get("suggested")
-                root = absolute(value) if value else None
+                # 独立存储的路径已经包含 CD2 盘名。旧 cloud_path 是 115 内部路径，不得复用。
+                if scope.storage == "local":
+                    root = absolute(config["cd2_root"].strip()) if config.get("cd2_root") else None
+                else:
+                    root = scope.target
+        if mount and (not root or root == Path("/")):
+            root = None
         if mount == Path("/"):
             raise ValueError("CD2 挂载目录不能是根目录")
         first = number(config.get("first"), 5, 1, 1440)
@@ -106,7 +112,6 @@ class Policy:
             number(config.get("cap"), 240, first, 1440),
             mount,
             root,
-            (config.get("account") or "").strip(),
             scope,
         )
 
@@ -127,19 +132,41 @@ class Policy:
                 str(self.scope.source),
                 str(self.scope.target),
                 str(self.remote),
-                self.account if self.mount else "",
+                "cd2-grpc" if self.mount else "",
             ]
-        return [str(self.mount), str(self.remote), self.account] if storage == "local" else []
+        return [str(self.mount), str(self.remote), "cd2-grpc"] if storage == "local" else []
+
+    def compatible_retry(self, old, storage, reason):
+        if old == self.mapping(storage):
+            return True
+        # 旧版 2.1.0 找不到 MP 115 账号时还未发出初始化。只接续同一独立 CD2 目标。
+        if (
+            not self.scope
+            or self.scope.kind != "cd2"
+            or self.scope.storage == "local"
+            or reason != "CD2 未匹配已授权的 MP 115 存储实例"
+        ):
+            return False
+        return (
+            self.scope.same_storage(self.scope.storage, storage)
+            and isinstance(old, list)
+            and len(old) == 6
+            and old[:4] == self.mapping(storage)[:4]
+        )
 
     def description(self):
         if self.scope:
             entry = f"{self.scope.source or '本地'} → {self.scope.storage} · {self.scope.target}"
-            if self.mount:
-                entry += f" → 115 {self.remote or '未选择目录，暂停整理'}"
-            return entry
+        else:
+            entry = "全部内置 115"
         if self.mount:
-            return f"全部内置 115，CD2 本地挂载 {self.mount} → 115 {self.remote}"
-        return "全部内置 115"
+            if not self.scope:
+                entry += f"，本地挂载 {self.mount}"
+            if not self.scope or self.scope.storage == "local":
+                entry += f" → CD2 {self.remote or '目录待选择'}"
+            else:
+                entry += "（CD2 原生秒传）"
+        return entry
 
     def route(self, item, storage, operator, path, mode):
         if item.storage != "local" or mode not in ("copy", "move"):
@@ -184,8 +211,27 @@ def digests(path, version):
     return sha.hexdigest(), prefix or sha.hexdigest()
 
 
-def init_upload(pan, path, version, cid, name):
-    sha, prefix = digests(path, version)
+_digest_locks = [Lock() for _ in range(64)]
+
+
+def digest_record(directory, key, value=None):
+    # 单独保存最近 512 个文件的摘要，缓存锁只覆盖查询和写入，不在扫描文件期间持有数据库锁。
+    with closing(sqlite3.connect(directory / "digests.sqlite", timeout=2)) as db, db:
+        db.execute("CREATE TABLE IF NOT EXISTS hashes (identity TEXT UNIQUE, sha TEXT, prefix TEXT)")
+        if value is None:
+            row = db.execute("SELECT sha, prefix FROM hashes WHERE identity=?", (key,)).fetchone()
+            if row and all(re.fullmatch("[0-9a-f]{40}", x or "") for x in row):
+                return row
+        else:
+            db.execute("INSERT OR REPLACE INTO hashes VALUES (?,?,?)", (key, *value))
+            db.execute(
+                "DELETE FROM hashes WHERE rowid IN (SELECT rowid FROM hashes ORDER BY rowid DESC LIMIT -1 OFFSET 512)"
+            )
+    return None
+
+
+def init_upload(pan, path, version, cid, name, hashes):
+    sha, prefix = hashes
     data = {
         "file_name": name,
         "file_size": version[2],
@@ -245,11 +291,78 @@ def confirm(pan, remote, receipt, size):
 
 
 class Gate:
-    def __init__(self, policy, get_pan, logger):
+    def __init__(self, policy, get_config, logger, data_path=None):
         self.policy = policy
-        self.get_pan = get_pan
+        self.get_config = get_config
+        self.data_path = data_path
         self.logger = logger
         self._locks = [Lock() for _ in range(32)]
+
+    def hashes(self, path, version):
+        # lru_cache 允许并发重复计算。按源文件加锁，跨目标和两条链路复用一次扫描。
+        with _digest_locks[hash(version) % len(_digest_locks)]:
+            if identity(path) != version:
+                raise Review("摘要读取前源文件已变化")
+            key = str(version)
+            directory = None
+            if self.data_path:
+                try:
+                    directory = self.data_path()
+                    result = digest_record(directory, key)
+                    if result:
+                        self.logger.info(f"【秒传门禁】{path.name} 复用 SHA1 摘要")
+                        return result
+                except (OSError, sqlite3.Error, ValueError):
+                    directory = None
+                    self.logger.warning("【秒传门禁】摘要缓存不可用，仅使用内存缓存")
+            result = digests(path, version)
+            if directory:
+                try:
+                    digest_record(directory, key, result)
+                except (OSError, sqlite3.Error):
+                    self.logger.warning("【秒传门禁】摘要缓存写入失败")
+            return result
+
+    def cd2_transfer(self, operator, remote, path, version):
+        from .cd2 import rapid
+
+        rapid(operator, self.get_config, remote, path, version, self.hashes, self.logger)
+
+    def builtin_transfer(self, pan, remote, path, version):
+        if getattr(pan, "_limit_until", 0) > time.time():
+            raise Miss("115 风控冷却中")
+        if pan.get_item_strict(remote):
+            raise Review("云端目标已存在，拒绝重复创建")
+        folder = pan.get_folder(remote.parent)
+        if not folder or folder.type != "dir":
+            raise Miss("115 目标目录不可用")
+        cid = folder.fileid or ("0" if remote.parent == Path("/") else None)
+        if cid is None:
+            raise Miss("115 目标目录缺少 ID")
+        receipt = init_upload(pan, path, version, cid, remote.name, self.hashes(path, version))
+        if receipt is None:
+            raise Miss("未命中秒传，已拦截普通上传")
+        try:
+            return confirm(pan, remote, receipt, version[2])
+        except Review:
+            raise
+        except Exception as exc:
+            raise Review("115 秒传回执待确认") from exc
+
+    def cd2_result(self, operator, storage, target, size):
+        for delay in (0, 0.5, 1.5):
+            if delay:
+                time.sleep(delay)
+            item = operator.get_item_strict(target)
+            if (
+                item
+                and item.type == "file"
+                and item.size == size
+                and Path(item.path) == target
+                and (storage == "local" or self.policy.scope.same_storage(item.storage, storage))
+            ):
+                return item
+        raise Review("云端已秒传，CD2 目标尚未同步或存储不匹配，请刷新后核对")
 
     def transfer(
         self,
@@ -276,9 +389,9 @@ class Gate:
         path = Path(fileitem.path)
         if ".." in target_file.parts or not target_file.is_absolute():
             raise Review("目标路径无效")
-        if route == "CD2" and not policy.remote:
-            raise Review("请先在插件设置中选择对应的 115 网盘目录")
-        remote = policy.remote / target_file.relative_to(policy.mount) if route == "CD2" else target_file
+        remote = target_file
+        if route == "CD2" and policy.remote:
+            remote = policy.remote / target_file.relative_to(policy.mount)
         with self._locks[hash(remote) % len(self._locks)]:
             version = identity(path)
             size = version[2]
@@ -288,60 +401,33 @@ class Gate:
             ):
                 raise Review("源文件大小或修改时间已变化")
             label = f"【秒传门禁】{route} {path.name} → {target_file} ({size / MIB:.1f} MiB)"
-            # 内置小文件本身会先尝试秒传。CD2 挂载写入前仍要主动判断。
-            if size <= policy.limit and route == "115":
-                self.logger.info(f"{label} 未超过门槛，沿用 MP 先秒传后上传")
+            # 门槛内交给原存储完成秒传与回落，避免插件预检后由存储再次计算整文件摘要。
+            if size <= policy.limit:
+                self.logger.info(f"{label} 未超过门槛，沿用原存储上传流程")
                 return original(*args)
             self.logger.info(f"{label} 开始检查，门槛 {policy.limit // MIB} MiB")
             try:
-                pan = self.get_pan(policy.account) if route == "CD2" else target_oper
-                if getattr(pan, "_limit_until", 0) > time.time():
-                    raise Miss("115 风控冷却中")
-                if pan.get_item_strict(remote):
-                    raise Review("云端目标已存在，拒绝重复创建")
-                folder = pan.get_folder(remote.parent)
-                if not folder or folder.type != "dir":
-                    raise Miss("115 目标目录不可用")
-                cid = folder.fileid or ("0" if remote.parent == Path("/") else None)
-                if cid is None:
-                    raise Miss("115 目标目录缺少 ID")
-                receipt = init_upload(pan, path, version, cid, remote.name)
-            except (Miss, Review):
+                if route == "CD2":
+                    if not policy.remote:
+                        raise Review("请先选择本地挂载对应的 CD2 目录（含盘名）")
+                    self.cd2_transfer(target_oper, remote, path, version)
+                else:
+                    item = self.builtin_transfer(target_oper, remote, path, version)
+            except Review:
                 raise
             except Exception as exc:
-                raise Miss(f"115 检查失败 ({type(exc).__name__})") from exc
-            if identity(path) != version:
-                raise Review("源文件发生变化，请核对远端结果")
-            if receipt is None:
-                if size > policy.limit:
-                    raise Miss("未命中秒传，已拦截普通上传")
-                self.logger.info(f"{label} 未命中且未超过门槛，允许普通上传")
-                return original(*args)
+                try:
+                    unchanged = identity(path) == version
+                except OSError:
+                    unchanged = False
+                if not unchanged:
+                    raise Review("检查期间源文件已变化，停止重试") from exc
+                if isinstance(exc, Miss):
+                    raise
+                raise Miss(f"{route} 检查失败 ({type(exc).__name__})") from exc
             try:
-                item = confirm(pan, remote, receipt, size)
                 if route == "CD2":
-                    # V3 跨存储移动会先执行 copy。远端 CD2 必须确认目标后才交回宿主。
-                    mounted = target_oper.get_item_strict(target_file)
-                    if not mounted and transfer_type == "copy" and target_storage == "local":
-                        # 云端已核对 ID 和大小。复制时保留源文件，按挂载位置返回回执。
-                        self.logger.warning(f"{label} 云端已确认，CD2 尚未刷新，刮削可能需要稍后补跑")
-                        item = item.model_copy(
-                            update={
-                                "storage": "local",
-                                "path": str(target_file),
-                                "fileid": None,
-                                "pickcode": None,
-                            }
-                        )
-                    else:
-                        if not mounted or mounted.type != "file" or mounted.size != size:
-                            raise Review("已秒传，CD2 挂载尚未同步，请刷新目录后核对")
-                        if target_storage != "local" and (
-                            not policy.scope.same_storage(mounted.storage, target_storage)
-                            or Path(mounted.path) != target_file
-                        ):
-                            raise Review("CD2 返回的存储或文件路径不匹配")
-                        item = mounted
+                    item = self.cd2_result(target_oper, target_storage, target_file, size)
                 if identity(path) != version:
                     raise Review("秒传后源文件发生变化")
                 if transfer_type == "move" and not source_oper.delete(fileitem):

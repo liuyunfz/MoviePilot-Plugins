@@ -56,7 +56,7 @@ def choices(directories, storages):
         if getattr(storage, "id", None):
             by_ref[storage.id] = storage
     items = [{"title": "全部内置 115", "value": "all"}]
-    mounts, paths = set(), {"/"}
+    mounts, paths = set(), {"/115open", "/115"}
     for directory in directories:
         ref = directory.library_storage or "local"
         storage = by_ref.get(ref)
@@ -72,26 +72,16 @@ def choices(directories, storages):
         except ValueError:
             continue
         kind = "builtin" if provider == "u115" else "cd2"
-        suggested = ""
-        if kind == "builtin":
-            paths.add(str(target))
-        else:
+        if kind == "cd2":
             if target == absolute("/"):
                 continue
             if provider == "local":
                 mounts.add(str(target))
-            prefix = target.parts[1].lower()
-            # 仅在 CD2 的首段明显是 115 盘名时建议去掉它。本地绑定路径无法自动推断。
-            if prefix.startswith("115"):
-                candidate = "/" + "/".join(target.parts[2:])
-                paths.add(candidate)
-                if provider != "local":
-                    suggested = candidate
-            elif provider != "local" and not any(
-                tag in f"{provider} {name}".lower() for tag in ("clouddrive", "cd2")
-            ):
+            elif any(tag in f"{provider} {name}".lower() for tag in ("clouddrive", "cd2")):
+                paths.add(str(target))
+                paths.add("/" + target.parts[1])
+            else:
                 continue
-            paths.add("/" + target.name)
         if (directory.storage or "local") != "local" or directory.transfer_type not in (
             None,
             "",
@@ -104,7 +94,6 @@ def choices(directories, storages):
             "storage": key,
             "source": source,
             "target": str(target),
-            "suggested": suggested,
         }
         if any(item["value"] == value for item in items):
             continue
@@ -138,13 +127,15 @@ def form(directory_helper, storage_helper, logger, saved=None):
     items, mounts, paths = choices(directories, storages)
     saved = saved or {}
     current = saved.get("scope", "manual" if saved.get("mount") else "all")
-    if isinstance(current, dict) and not any(item["value"] == current for item in items):
-        items.append(
-            {
-                "title": f"已保存 · {current.get('target')}（请核对原配置）",
-                "value": current,
-            }
-        )
+    if isinstance(current, dict):
+        # 旧版保存了去掉盘名的网盘路径。保留选择器的值以便升级回显，执行时只用 CD2 原路径。
+        key = {k: v for k, v in current.items() if k != "suggested"}
+        for item in items:
+            if item["value"] == key:
+                item["value"] = current
+                break
+        else:
+            items.append({"title": f"已保存 · {current.get('target')}（请核对原配置）", "value": current})
     defaults = {
         "enabled": False,
         "limit": 10240,
@@ -152,9 +143,9 @@ def form(directory_helper, storage_helper, logger, saved=None):
         "first": 5,
         "cap": 240,
         "mount": "",
-        "remote": "/",
+        "cd2_root": "",
     }
-    defaults.update(scope=current, cloud_path="")
+    defaults.update(scope=current)
     selector = field(
         "scope",
         "接管的整理目录",
@@ -164,54 +155,31 @@ def form(directory_helper, storage_helper, logger, saved=None):
             " : '选择具体配置可限定下载目录、目标存储和媒体库。' }}"
         ),
         persistentHint=True,
-        **{
-            "onUpdate:modelValue": "(value) => { model.scope = value; model.cloud_path = value.suggested || '' }"
-        },
+        **{"onUpdate:modelValue": "(value) => { model.scope = value; model.cd2_root = '' }"},
     )
     cd2 = [
-        label("仅适用于 CD2 的 115 目录。请在 MP 授权同一 115 账号。"),
+        label("通过 CD2 直接尝试秒传，无需在 MP 内置 115 再次授权。"),
         node(
             "div",
-            row(
-                field(
-                    "cloud_path",
-                    "对应的 115 网盘目录",
-                    component="VCombobox",
-                    items=paths,
-                    placeholder="{{ scope.suggested || '选择常用目录或输入绝对路径' }}",
-                    persistentPlaceholder=True,
-                    clearable=True,
-                    hint="请核对 115 内的实际路径，可选择或输入。",
-                    persistentHint=True,
-                ),
-            ),
-            show="scope.kind === 'cd2'",
-        ),
-        node(
-            "div",
-            row(
-                field(
-                    "mount",
-                    "CD2 本地挂载目录",
-                    component="VCombobox",
-                    items=mounts,
-                    clearable=True,
-                ),
-                field("remote", "对应的 115 网盘目录", component="VCombobox", items=paths),
-            ),
+            row(field("mount", "CD2 本地挂载目录", component="VCombobox", items=mounts, clearable=True)),
             show="scope === 'manual'",
         ),
+        node(
+            "div",
+            row(
+                field(
+                    "cd2_root",
+                    "挂载对应的 CD2 目录",
+                    component="VCombobox",
+                    items=paths,
+                    clearable=True,
+                    hint="请包含盘名，如 /115open/媒体库。仅选择实际挂载的 115 目录。",
+                    persistentHint=True,
+                )
+            ),
+            show="scope === 'manual' || scope.storage === 'local'",
+        ),
     ]
-    if hasattr(storage_helper, "get_storage_id"):
-        defaults["account"] = ""
-        accounts = [{"title": "默认（首个 115）", "value": ""}]
-        accounts.extend(
-            {"title": s.name or s.id, "value": s.id} for s in storages if s.type == "u115" and s.id
-        )
-        if len(accounts) > 1:
-            cd2.append(row(field("account", "115 存储账号", items=accounts)))
-        else:
-            cd2.append(row(field("account", "115 实例 ID", placeholder="留空使用首个 115")))
     return [
         node(
             "VForm",
@@ -314,7 +282,7 @@ def page(host, error):
                 "VAlert",
                 type="warning",
                 variant="tonal",
-                text="请先选择 115 网盘目录。当前范围的整理将被拦截。",
+                text="请为本地挂载选择含盘名的 CD2 目录。超过门槛的整理将被拦截。",
             )
         )
     if policy.retries:

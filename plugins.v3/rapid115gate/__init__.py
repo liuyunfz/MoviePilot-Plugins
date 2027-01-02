@@ -10,14 +10,14 @@ except ModuleNotFoundError as exc:
 
 from . import ui
 from .gate import Gate, Policy
-from .host import Host, get_pan, logger
+from .host import Host, logger
 
 
 class Rapid115Gate(_PluginBase):
     plugin_name = "115 秒传门禁"
     plugin_desc = "选择 MP 整理目录，保护内置 115 和 CD2，大文件未命中秒传时延后重试。"
     plugin_icon = "clouddisk.png"
-    plugin_version = "2.1.0"
+    plugin_version = "2.2.0"
     plugin_author = "liuyunfz"
     author_url = "https://github.com/liuyunfz"
     plugin_config_prefix = "rapid115gate_"
@@ -39,7 +39,7 @@ class Rapid115Gate(_PluginBase):
             from app.application.storage import StorageHelper
 
             policy = Policy.read(config, getattr(StorageHelper(), "is_same_storage", eq))
-            host = Host(Gate(policy, get_pan, logger), self)
+            host = Host(Gate(policy, self.get_config, logger, self.get_data_path), self)
             host.install()
             self._host = host
             logger.info(

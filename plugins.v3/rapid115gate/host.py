@@ -9,20 +9,6 @@ from app.sdk.logging import logger
 from .gate import Hooks, Miss, Review, identity
 
 
-def get_pan(account):
-    from app.application.storage import StorageHelper
-    from app.modules.filemanager.storages.u115 import U115Pan
-
-    if not hasattr(StorageHelper, "get_storage_id"):
-        if account:
-            raise Review("当前 MP 只支持单账号，无法使用指定的 115 存储实例")
-        return U115Pan()
-    config = StorageHelper().get_storage(account or "u115")
-    if not config or config.type != "u115" or not config.id:
-        raise Miss("CD2 未匹配已授权的 MP 115 存储实例")
-    return U115Pan(config.id)
-
-
 class Host(Hooks):
     def bind(self):
         from app.chain.transfer import execution
@@ -176,7 +162,7 @@ class Host(Hooks):
         try:
             try:
                 if prior.get("rapid115"):
-                    if prior.get("mapping") != mapping:
+                    if not policy.compatible_retry(prior.get("mapping"), storage, prior["rapid115"]):
                         raise Review("接管范围或 CD2 映射已变化，请核对重试目标")
                     if prior.get("version") != list(identity(Path(source["path"]))):
                         raise Review("退避期间源文件已变化")

@@ -48,7 +48,9 @@ def run(tmp_path, monkeypatch):
     local.get_item_strict.return_value = target
     normal = Mock(return_value=("fallback", ""))
     engine = gate.Gate(
-        gate.Policy.read({"mount": "/cd2/115", "remote": "/Movies", "limit": 0}), lambda _: pan, Mock()
+        gate.Policy.read({"mount": "/cd2/115", "cd2_root": "/115open/Movies", "limit": 0}),
+        lambda _: pan,
+        Mock(),
     )
 
     def execute(storage="u115", path="/cd2/115/show/ep.mkv", mode="move"):
@@ -59,7 +61,7 @@ def run(tmp_path, monkeypatch):
     return NS(**locals())
 
 
-@pytest.mark.parametrize("storage", ["u115", "personal-115", "local"])
+@pytest.mark.parametrize("storage", ["u115", "personal-115"])
 def test_hit_with_challenge(run, storage):
     run.pan._request_api.side_effect = [
         {
@@ -75,13 +77,11 @@ def test_hit_with_challenge(run, storage):
     assert calls[0].kwargs["data"]["fileid"] == hashlib.sha1(b"abcdef").hexdigest()
     assert calls[0].kwargs["data"]["target"] == "U_1_42"
     assert calls[1].kwargs["data"]["sign_val"] == hashlib.sha1(b"bcd").hexdigest().upper()
-    if storage == "local":
-        run.pan.get_folder.assert_called_once_with(Path("/Movies/show"))
     run.normal.assert_not_called()
     run.local.delete.assert_called_once_with(run.file)
 
 
-@pytest.mark.parametrize("storage", ["u115", "local"])
+@pytest.mark.parametrize("storage", ["u115", "personal-115"])
 @pytest.mark.parametrize(
     "reply",
     [
@@ -105,7 +105,7 @@ def test_threshold_and_route(run):
     run.file.size = gate.MIB
     run.engine.policy = gate.Policy.read({"mount": "/cd2/115", "limit": 1})
     assert run.execute("local")[0] == "fallback"
-    run.pan._request_api.assert_called_once()
+    run.pan._request_api.assert_not_called()
     assert run.execute("u115")[0] == "fallback"
     run.pan._request_api.reset_mock()
     for mode in ("link", "softlink", "reflink"):
@@ -116,7 +116,7 @@ def test_threshold_and_route(run):
     run.pan._request_api.assert_not_called()
 
 
-@pytest.mark.parametrize("failure", ["id", "size", "mount", "changed"])
+@pytest.mark.parametrize("failure", ["id", "size", "changed"])
 def test_move_preserves_source_if_unconfirmed(run, failure):
     def upload(*args, **kwargs):
         if failure == "changed":
@@ -128,11 +128,9 @@ def test_move_preserves_source_if_unconfirmed(run, failure):
         run.target.fileid = "9"
     if failure == "size":
         run.target.size = 80
-    if failure == "mount":
-        run.local.get_item_strict.return_value = None
     run.pan.get_item_strict.side_effect = [None] + [run.target] * 3
     with pytest.raises(gate.Review):
-        run.execute("local")
+        run.execute("u115")
     run.local.delete.assert_not_called()
     run.normal.assert_not_called()
 
@@ -190,33 +188,34 @@ def test_selected_scope(run):
     assert transfer(item=NS(storage="local", path=str(run.source.parent) + "2/ep.mkv"))[0] == "fallback"
     run.pan._request_api.assert_not_called()
     run.normal.reset_mock()
+    run.engine.cd2_transfer = Mock(side_effect=gate.Miss("未命中"))
     with pytest.raises(gate.Miss):
         transfer()
-    run.pan.get_folder.assert_called_once_with(Path("/媒体库/剧集"))
+    assert run.engine.cd2_transfer.call_args.args[1] == target
     run.engine.policy = gate.Policy.read({**config, "cloud_path": "/影视"})
-    run.pan.get_item_strict.side_effect = [None, run.target]
-    run.pan._request_api.return_value = {"state": True, "data": {"status": 2, "file_id": "8"}}
+    run.engine.cd2_transfer.side_effect = None
     mounted = NS(storage="cloud", path=str(target), size=6, type="file")
     operator.get_item_strict.return_value = mounted
     assert transfer() == (mounted, "")
-    run.pan.get_folder.assert_called_with(Path("/影视/剧集"))
+    assert run.engine.cd2_transfer.call_args.args[1] == target
+    run.pan.get_folder.assert_not_called()
     run.local.delete.assert_called_once_with(run.file)
     run.normal.assert_not_called()
 
 
 def test_missing_cloud_path_and_remote_sync(run):
-    scope = {"kind": "cd2", "storage": "cd2", "source": "", "target": "/115open"}
-    run.engine.policy = gate.Policy.read({"scope": scope})
-    args = (run.normal, run.file, "cd2", run.local, run.local, Path("/115open/ep.mkv"), "copy")
+    config = {"mount": "/mnt/115", "remote": "/影视", "limit": 0}
+    run.engine.policy = gate.Policy.read(config)
+    args = (run.normal, run.file, "local", run.local, run.local, Path("/mnt/115/ep.mkv"), "copy")
     with pytest.raises(gate.Review, match="选择"):
         run.engine.transfer(*args)
-    run.pan._request_api.assert_not_called()
-    run.engine.policy = gate.Policy.read({"scope": scope, "cloud_path": "/"})
-    run.pan.get_item_strict.side_effect = [None, run.target]
-    run.pan._request_api.return_value = {"state": True, "data": {"status": 2, "file_id": "8"}}
+    run.engine.policy = gate.Policy.read({**config, "cd2_root": "/115open/影视"})
+    run.engine.cd2_transfer = Mock()
     run.local.get_item_strict.return_value = None
     with pytest.raises(gate.Review, match="尚未同步"):
         run.engine.transfer(*args)
+    assert run.engine.cd2_transfer.call_args.args[1] == Path("/115open/影视/ep.mkv")
+    run.pan._request_api.assert_not_called()
     run.local.delete.assert_not_called()
     run.normal.assert_not_called()
 
@@ -231,6 +230,36 @@ def test_configured_builtin_and_legacy_mount(run):
     assert not policy.route(run.file, "second", run.pan, Path("/Movies/1"), "copy")
     assert not policy.route(run.file, "first", run.pan, Path("/Movies2/1"), "copy")
     assert gate.Policy.read({"scope": "all", "mount": "/old"}).mount is None
-    assert gate.Policy.read({"mount": "/old"}).mapping("local") == ["/old", "/", ""]
+    assert gate.Policy.read({"mount": "/old"}).remote is None
     with pytest.raises(ValueError):
         gate.Policy.read({"scope": {**scope, "target": "/bad/../path"}})
+
+
+def test_digest_cache_concurrent_and_persistent(run, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    gate.digests.cache_clear()
+    run.engine.data_path = lambda: run.source.parent
+    version = gate.identity(run.source)
+    with ThreadPoolExecutor(6) as pool:
+        pairs = list(pool.map(lambda _: run.engine.hashes(run.source, version), range(12)))
+    assert len(set(pairs)) == 1 and gate.digests.cache_info().misses == 1
+    gate.digests.cache_clear()
+    assert run.engine.hashes(run.source, version) == pairs[0]
+    assert gate.digests.cache_info().misses == 0
+    run.source.write_bytes(b"changed")
+    with pytest.raises(gate.Review):
+        run.engine.hashes(run.source, version)
+    assert run.engine.hashes(run.source, gate.identity(run.source)) != pairs[0]
+    assert gate.digests.cache_info().misses == 1
+
+
+def test_only_safe_legacy_retry_can_migrate():
+    scope = {"kind": "cd2", "storage": "cloud", "target": "/115open/媒体库", "source": "/q_media"}
+    p = gate.Policy.read({"scope": scope})
+    old = ["cd2", "cloud", "/q_media", "/115open/媒体库", "/媒体库", ""]
+    reason = "CD2 未匹配已授权的 MP 115 存储实例"
+    assert p.compatible_retry(old, "cloud", reason)
+    assert not p.compatible_retry(old, "cloud", "已有回执")
+    old[3] = "/115open/另一个目录"
+    assert not p.compatible_retry(old, "cloud", reason)
