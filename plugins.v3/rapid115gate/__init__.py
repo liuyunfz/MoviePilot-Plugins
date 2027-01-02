@@ -1,0 +1,63 @@
+"""MoviePilot 115 秒传门禁。"""
+
+from app.sdk.plugin import _PluginBase
+
+from . import ui
+from .gate import Gate, Policy
+from .host import Host, account_items, get_pan, logger
+
+
+class Rapid115Gate(_PluginBase):
+    plugin_name = "115 秒传门禁"
+    plugin_desc = "大文件未命中秒传时延后整理，支持内置 115 和 CD2 挂载目录。"
+    plugin_icon = "clouddisk.png"
+    plugin_version = "2.0.0"
+    plugin_author = "liuyunfz"
+    author_url = "https://github.com/liuyunfz"
+    plugin_config_prefix = "rapid115gate_"
+    plugin_order = 29
+    auth_level = 2
+    _host = None
+    _error = ""
+
+    def init_plugin(self, config=None):
+        self.stop_service()
+        self._error = ""
+        if not config or not config.get("enabled"):
+            return
+        try:
+            policy = Policy.read(config)
+            host = Host(Gate(policy, get_pan, logger), self)
+            host.install()
+            self._host = host
+            logger.info(
+                f"【秒传门禁】已启用，CD2 挂载 {policy.mount or '未配置'}，"
+                f"最多重试 {policy.retries} 次，间隔 {policy.first}–{policy.cap} 分钟"
+            )
+        except (ValueError, TypeError, ImportError, AttributeError, KeyError) as exc:
+            self._error = f"门禁未启用，请检查版本与路径设置 ({type(exc).__name__})"
+            logger.error(f"【秒传门禁】{self._error}")
+
+    def get_state(self):
+        return self._host is not None
+
+    def stop_service(self):
+        if self._host:
+            self._host.stop()
+            self._host = None
+
+    @staticmethod
+    def get_command():
+        return []
+
+    def get_api(self):
+        return []
+
+    def get_service(self):
+        return self._host.services() if self._host else []
+
+    def get_page(self):
+        return ui.page(self._host, self._error)
+
+    def get_form(self):
+        return ui.form(account_items())

@@ -1,11 +1,12 @@
 # MoviePilot 插件库
 
-「连载订阅保护」和「官组站点绑定」支持 MoviePilot V2 和 V3。其余插件面向 MoviePilot V2，提供 PT 站点任务、论坛与云盘签到，以及 CloudDrive2 文件事件联动。
+「115 秒传门禁」「连载订阅保护」和「官组站点绑定」支持 MoviePilot V2 和 V3。其余插件面向 MoviePilot V2，提供 PT 站点任务、论坛与云盘签到，以及 CloudDrive2 文件事件联动。
 
 ## 插件一览
 
 | 插件 | 插件 ID | 版本 | 功能 | 使用说明 |
 | --- | --- | --- | --- | --- |
+| 115 秒传门禁 | `Rapid115Gate` | V2 用 1.0.0，V3 用 2.0.0 | 内置 115 与 CD2 挂载整理时，超过 10 GiB 的文件未命中秒传则退避重试 | [挂载映射与退避配置](doc/rapid115gate.md) |
 | 连载订阅保护 | `SeriesGuard` | V2 用 1.4.0，V3 用 2.4.0 | 追平后暂缓完成并预留下一批搜索集数，筛查历史并批量恢复漏追的剧集 | [配置与示例](doc/seriesguard.md) |
 | 官组站点绑定 | `ReleaseGroupSiteBinding` | V2 用 1.0.0，V3 用 2.0.0 | 按官组限定下载来源，可导入官组、填充订阅站点和查看媒体卡片 | [配置与示例](doc/releasegroupsitebinding.md) |
 | PT 自动任务 | `PTAutoTask` | 1.2.0 | 多站点签到、喊话、领取任务与福利，按站点汇总结果 | [配置与开发](doc/ptautotask.md) |
@@ -25,7 +26,7 @@
 3. 首次运行后查看插件详情与日志，确认账号、执行结果和通知设置。
 4. 更新时在插件商店刷新本仓库并升级。商店按系统版本读取 [V2 索引](package.json) 或 [V3 索引](package.v3.json)。
 
-本地调试可将 `plugins/<插件目录>`（V2）或 `plugins.v3/<插件目录>`（V3） 复制到 MoviePilot 的 `app/plugins` 下，再重载插件。签到和 Webhook 插件同时提供对应 ZIP 源码包。连载订阅保护提供 [V2 ZIP](plugins/seriesguard.zip) 和 [V3 ZIP](plugins.v3/seriesguard.zip)，解压后保留插件目录结构。ZIP 不包含 Cookie、配置、运行历史或 Python 缓存。
+本地调试可将 `plugins/<插件目录>`（V2）或 `plugins.v3/<插件目录>`（V3） 复制到 MoviePilot 的 `app/plugins` 下，再重载插件。签到和 Webhook 插件同时提供对应 ZIP 源码包。连载订阅保护提供 [V2 ZIP](plugins/seriesguard.zip) 和 [V3 ZIP](plugins.v3/seriesguard.zip)，解压后保留插件目录结构。115 秒传门禁提供 [V2 ZIP](plugins/rapid115gate.zip) 和 [V3 ZIP](plugins.v3/rapid115gate.zip)。ZIP 不包含 Cookie、配置、运行历史或 Python 缓存。
 
 ## 如何选择认证方式
 

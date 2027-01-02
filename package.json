@@ -102,5 +102,21 @@
     "plugin_readme": "https://raw.githubusercontent.com/liuyunfz/MoviePilot-Plugins/main/doc/seriesguard.md",
     "v2": true,
     "v3": false
+  },
+  "Rapid115Gate": {
+    "name": "115 秒传门禁",
+    "description": "内置 115 和 CD2 挂载目录的秒传检查。超过 10 GB 默认拦截普通上传，支持退避重试。",
+    "labels": "115,CloudDrive2,秒传,整理",
+    "version": "1.0.0",
+    "icon": "clouddisk.png",
+    "author": "liuyunfz",
+    "level": 2,
+    "history": {
+      "v1.0.0": "支持大文件秒传门禁、分段校验、退避错峰与重试上限。保存待重试任务并定时重新入队。"
+    },
+    "plugin_readme": "https://raw.githubusercontent.com/liuyunfz/MoviePilot-Plugins/main/doc/rapid115gate.md",
+    "system_version": ">=2.15.6,<3",
+    "v2": true,
+    "v3": false
   }
 }
