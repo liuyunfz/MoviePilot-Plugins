@@ -215,7 +215,7 @@ def test_settings_and_queue_ui(scene):
             ]
             with patch.object(StorageHelper, "get_storagies", return_value=accounts):
                 form, defaults = plugin.get_form()
-            selector = next(n for n in walk(form) if n["component"] == "VSelect")
+            selector = next(n for n in walk(form) if n["props"].get("model") == "account")
             assert selector["props"]["items"][-1] == {"title": "家庭盘", "value": "pan-1"}
             assert "private-token" not in json.dumps(form)
             with patch.object(StorageHelper, "get_storagies", side_effect=RuntimeError):
@@ -310,3 +310,113 @@ def test_legacy_v3_prevents_predelete(scene):
     assert not result.success and "提前清理" in result.message
     cleanup.assert_not_called()
     scene.pan.delete.assert_not_called()
+
+
+def test_directory_picker_and_cd2_command(scene):
+    if V3:
+        from app.application.directory import DirectoryHelper
+        from app.application.storage import StorageHelper
+    else:
+        from app.helper.directory import DirectoryHelper
+        from app.helper.storage import StorageHelper
+    from app.schemas.system import TransferDirectoryConf
+
+    def fields(items):
+        for item in items:
+            if "model" in item["props"]:
+                yield item["props"]["model"], {**item["props"], "component": item["component"]}
+            yield from fields(item.get("content", []))
+
+    directories = [
+        TransferDirectoryConf(
+            name="追剧",
+            storage="local",
+            download_path="/q_media/",
+            library_storage="clouddrive",
+            library_path="/115open/媒体库/",
+            transfer_type="move",
+        ),
+        TransferDirectoryConf(storage="local", library_storage="local", library_path="/mnt/cd2/115"),
+        TransferDirectoryConf(storage="local", library_storage="u115", library_path="/影视"),
+        TransferDirectoryConf(
+            storage="local", library_storage="local", library_path="/not-for-links", transfer_type="link"
+        ),
+    ]
+    accounts = [NS(type="clouddrive", name="CloudDrive 存储", config={"secret": "token"})]
+    scene.plugin.init_plugin({**scene.config, "mount": "/old"})
+    with (
+        patch.object(DirectoryHelper, "get_dirs", return_value=directories),
+        patch.object(StorageHelper, "get_storagies", return_value=accounts),
+    ):
+        form, defaults = scene.plugin.get_form()
+    controls = dict(fields(form))
+    assert defaults["scope"] == "manual"
+    items = controls["scope"]["items"]
+    assert len(items) == 5
+    assert controls["cloud_path"]["component"] == "VCombobox"
+    assert "/影视" in controls["cloud_path"]["items"]
+    assert "/mnt/cd2/115" in controls["mount"]["items"]
+    assert "追剧" in items[1]["title"] and "/q_media" in items[1]["props"]["subtitle"]
+    assert "token" not in str(form)
+    selected = items[1]["value"]
+    assert selected["suggested"] == "/媒体库"
+    assert selected["storage"] == "clouddrive"
+    selected["source"] = str(scene.path.parent)
+    scene.plugin.init_plugin({**scene.config, "scope": selected})
+    scene.plugin._host.gate.get_pan = lambda account: scene.pan
+    target_oper = Mock()
+    target_oper.schema.value = "clouddrive"
+    target_path = Path("/115open/媒体库/电影/movie.mkv")
+    item, message = TransHandler._TransHandler__transfer_command(
+        fileitem=scene.source,
+        target_storage="clouddrive",
+        source_oper=scene.local,
+        target_oper=target_oper,
+        target_file=target_path,
+        transfer_type="move",
+    )
+    assert not item and "已拦截普通上传" in message
+    target_oper.upload.assert_not_called()
+    scene.pan.get_folder.assert_called_once_with(Path("/媒体库/电影"))
+
+
+@pytest.mark.skipif(not V3, reason="V3 durable steps")
+def test_v3_cd2_retry_scope_change(scene):
+    from app.chain.transfer import execution as ex
+    from app.plugins.rapid115gate.gate import Miss
+
+    scope = {
+        "kind": "cd2",
+        "storage": "cloud",
+        "source": str(scene.path.parent),
+        "target": "/115open/媒体库",
+        "suggested": "/媒体库",
+    }
+    config = {**scene.config, "scope": scope}
+    scene.plugin.init_plugin(config)
+    runner = object.__new__(ex._DurableTransferStepRunner)
+    runner._command = Mock()
+    runner._task_id = "cd2"
+    runner._lease_token = "lease"
+    step = NS(
+        kind="materialize_target",
+        attempt_count=1,
+        result=None,
+        intent=NS(
+            payload={
+                "source": scene.source.model_dump(mode="json"),
+                "target_path": "/115open/媒体库/movie.mkv",
+                "target_storage": "cloud",
+                "transfer_type": "copy",
+            }
+        ),
+    )
+    execute = Mock(side_effect=Miss("未命中"))
+    with pytest.raises(ex._TransferRetryDeferred):
+        runner._execute_attempt(step=step, execute=execute, observe=Mock())
+    step.result = runner._command.defer.call_args.kwargs["evidence"]
+    scene.plugin.init_plugin({**config, "cloud_path": "/别处"})
+    with pytest.raises(ex._TransferManualReviewRequired):
+        runner._execute_attempt(step=step, execute=execute, observe=Mock())
+    execute.assert_called_once()
+    runner._command.manual_review.assert_called_once()

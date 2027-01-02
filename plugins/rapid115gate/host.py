@@ -144,9 +144,23 @@ class Host(Hooks):
             self.plugin.save_data("pending", self.pending)
 
     def command(
-        self, original, fileitem, target_storage, source_oper, target_oper, target_file, transfer_type
+        self,
+        original,
+        fileitem,
+        target_storage,
+        source_oper,
+        target_oper,
+        target_file,
+        transfer_type,
     ):
-        args = fileitem, target_storage, source_oper, target_oper, target_file, transfer_type
+        args = (
+            fileitem,
+            target_storage,
+            source_oper,
+            target_oper,
+            target_file,
+            transfer_type,
+        )
         policy = self.gate.policy
         path = fileitem.path
         context = self.current.get()
@@ -156,7 +170,12 @@ class Host(Hooks):
             return original(*args)
         task = context["task"] if context else None
         can_retry = task is not None and task.fileitem.path == path
-        target = [target_storage, str(target_file), transfer_type, str(policy.mount), str(policy.remote)]
+        target = [
+            target_storage,
+            str(target_file),
+            transfer_type,
+            *self.mapping(target_storage),
+        ]
         record = None
         try:
             version = list(identity(Path(path)))
@@ -201,6 +220,12 @@ class Host(Hooks):
         logger.error(message)
         return None, message
 
+    def mapping(self, storage):
+        policy = self.gate.policy
+        if policy.scope:
+            return policy.mapping(storage)
+        return [str(policy.mount), str(policy.remote)]
+
     def tick(self):
         from app.chain.transfer import TransferChain
 
@@ -214,7 +239,7 @@ class Host(Hooks):
                 try:
                     if list(identity(Path(path))) != record["version"]:
                         raise Review("源文件变化")
-                    if record["target"][3:] != [str(self.gate.policy.mount), str(self.gate.policy.remote)]:
+                    if record["target"][3:] != self.mapping(record["target"][0]):
                         raise Review("CD2 映射变化")
                     if record["retry"] > self.gate.policy.retries:
                         raise Review("已达调整后的重试上限")

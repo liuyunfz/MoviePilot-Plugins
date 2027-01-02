@@ -2,7 +2,7 @@
 
 from itertools import groupby
 
-from .gate import MIB
+from .gate import MIB, absolute
 
 
 def node(component, *children, text=None, **props):
@@ -36,9 +36,9 @@ def row(*fields):
     )
 
 
-def field(key, title, **props):
+def field(key, title, component=None, **props):
     return node(
-        "VSelect" if "items" in props else "VTextField",
+        component or ("VSelect" if "items" in props else "VTextField"),
         model=key,
         label=title,
         variant="outlined",
@@ -48,7 +48,103 @@ def field(key, title, **props):
     )
 
 
-def form(accounts=None):
+def choices(directories, storages):
+    """只将目录和存储标识放入表单，绝不传递连接配置。"""
+    by_ref = {}
+    for storage in storages:
+        by_ref.setdefault(storage.type, storage)
+        if getattr(storage, "id", None):
+            by_ref[storage.id] = storage
+    items = [{"title": "全部内置 115", "value": "all"}]
+    mounts, paths = set(), {"/"}
+    for directory in directories:
+        ref = directory.library_storage or "local"
+        storage = by_ref.get(ref)
+        key = getattr(storage, "id", None) or ref
+        provider = getattr(storage, "type", None) or ref
+        name = getattr(storage, "name", None) or {
+            "local": "本地挂载",
+            "u115": "内置 115",
+        }.get(provider, provider)
+        try:
+            target = absolute(directory.library_path)
+            source = str(absolute(directory.download_path)) if directory.download_path else ""
+        except ValueError:
+            continue
+        kind = "builtin" if provider == "u115" else "cd2"
+        suggested = ""
+        if kind == "builtin":
+            paths.add(str(target))
+        else:
+            if target == absolute("/"):
+                continue
+            if provider == "local":
+                mounts.add(str(target))
+            prefix = target.parts[1].lower()
+            # 仅在 CD2 的首段明显是 115 盘名时建议去掉它。本地绑定路径无法自动推断。
+            if prefix.startswith("115"):
+                candidate = "/" + "/".join(target.parts[2:])
+                paths.add(candidate)
+                if provider != "local":
+                    suggested = candidate
+            elif provider != "local" and not any(
+                tag in f"{provider} {name}".lower() for tag in ("clouddrive", "cd2")
+            ):
+                continue
+            paths.add("/" + target.name)
+        if (directory.storage or "local") != "local" or directory.transfer_type not in (
+            None,
+            "",
+            "copy",
+            "move",
+        ):
+            continue
+        value = {
+            "kind": kind,
+            "storage": key,
+            "source": source,
+            "target": str(target),
+            "suggested": suggested,
+        }
+        if any(item["value"] == value for item in items):
+            continue
+        title = f"{directory.name}（{name}）" if directory.name else name
+        items.append(
+            {
+                "title": title,
+                "value": value,
+                "props": {
+                    "subtitle": f"{source or '本地'} → {target}",
+                    "lines": "three",
+                    "style": "overflow-wrap:anywhere",
+                },
+            }
+        )
+    items.append({"title": "全部内置 115 ＋ 手动指定本地挂载", "value": "manual"})
+    return items, sorted(mounts), sorted(paths)
+
+
+def form(directory_helper, storage_helper, logger, saved=None):
+    try:
+        directories = directory_helper.get_dirs()
+    except (RuntimeError, ValueError, TypeError, AttributeError) as exc:
+        logger.warning(f"【秒传门禁】读取整理目录失败 ({type(exc).__name__})")
+        directories = []
+    try:
+        storages = storage_helper.get_storagies()
+    except (RuntimeError, ValueError, TypeError, AttributeError) as exc:
+        logger.warning(f"【秒传门禁】读取存储列表失败 ({type(exc).__name__})")
+        storages = []
+    items, mounts, paths = choices(directories, storages)
+    saved = saved or {}
+    current = saved.get("scope", "manual" if saved.get("mount") else "all")
+    if isinstance(current, dict) and not any(item["value"] == current for item in items):
+        items.append(
+            {
+                "title": f"已保存 · {current.get('target')}（请核对原配置）",
+                "value": current,
+            }
+        )
     defaults = {
         "enabled": False,
         "limit": 10240,
@@ -58,21 +154,69 @@ def form(accounts=None):
         "mount": "",
         "remote": "/",
     }
-    paths = [
-        field("mount", "MP 内的挂载目录", placeholder="/mnt/cd2/115", persistentPlaceholder=True),
-        field("remote", "对应的云端目录", placeholder="/影视"),
+    defaults.update(scope=current, cloud_path="")
+    selector = field(
+        "scope",
+        "接管的整理目录",
+        items=items,
+        hint=(
+            "{{ scope.target ? (scope.source || '本地') + ' → ' + scope.target"
+            " : '选择具体配置可限定下载目录、目标存储和媒体库。' }}"
+        ),
+        persistentHint=True,
+        **{
+            "onUpdate:modelValue": "(value) => { model.scope = value; model.cloud_path = value.suggested || '' }"
+        },
+    )
+    cd2 = [
+        label("仅适用于 CD2 的 115 目录。请在 MP 授权同一 115 账号。"),
+        node(
+            "div",
+            row(
+                field(
+                    "cloud_path",
+                    "对应的 115 网盘目录",
+                    component="VCombobox",
+                    items=paths,
+                    placeholder="{{ scope.suggested || '选择常用目录或输入绝对路径' }}",
+                    persistentPlaceholder=True,
+                    clearable=True,
+                    hint="请核对 115 内的实际路径，可选择或输入。",
+                    persistentHint=True,
+                ),
+            ),
+            show="scope.kind === 'cd2'",
+        ),
+        node(
+            "div",
+            row(
+                field(
+                    "mount",
+                    "CD2 本地挂载目录",
+                    component="VCombobox",
+                    items=mounts,
+                    clearable=True,
+                ),
+                field("remote", "对应的 115 网盘目录", component="VCombobox", items=paths),
+            ),
+            show="scope === 'manual'",
+        ),
     ]
-    if accounts is not None:
+    if hasattr(storage_helper, "get_storage_id"):
         defaults["account"] = ""
-        if accounts:
-            paths.append(field("account", "115 存储账号", items=accounts))
+        accounts = [{"title": "默认（首个 115）", "value": ""}]
+        accounts.extend(
+            {"title": s.name or s.id, "value": s.id} for s in storages if s.type == "u115" and s.id
+        )
+        if len(accounts) > 1:
+            cd2.append(row(field("account", "115 存储账号", items=accounts)))
         else:
-            paths.append(field("account", "115 实例 ID", placeholder="留空使用首个 115"))
+            cd2.append(row(field("account", "115 实例 ID", placeholder="留空使用首个 115")))
     return [
         node(
             "VForm",
             panel(
-                "普通上传门槛",
+                "接管范围",
                 node(
                     "VSwitch",
                     model="enabled",
@@ -81,7 +225,26 @@ def form(accounts=None):
                     color="primary",
                     hideDetails=True,
                 ),
-                row(field("limit", "普通上传大小上限", type="number", min=0, max=1048576, suffix="MiB")),
+                row(selector),
+                node(
+                    "div",
+                    *cd2,
+                    show="scope === 'manual' || scope.kind === 'cd2'",
+                    **{"class": "border-t mt-4 pt-3"},
+                ),
+            ),
+            panel(
+                "普通上传门槛",
+                row(
+                    field(
+                        "limit",
+                        "普通上传大小上限",
+                        type="number",
+                        min=0,
+                        max=1048576,
+                        suffix="MiB",
+                    )
+                ),
                 label(
                     "默认 10240 MiB（10 GiB）。超过门槛只允许秒传，填 0 可保护全部非空文件。",
                     "text-body-2 text-medium-emphasis mt-3",
@@ -101,16 +264,16 @@ def form(accounts=None):
                         hint="0–30 次，首次不计",
                         persistentHint=True,
                     ),
-                    field("first", "首次间隔", type="number", min=1, max=1440, suffix="分钟"),
+                    field(
+                        "first",
+                        "首次间隔",
+                        type="number",
+                        min=1,
+                        max=1440,
+                        suffix="分钟",
+                    ),
                     field("cap", "间隔上限", type="number", min=1, max=1440, suffix="分钟"),
                 ),
-            ),
-            panel(
-                "CD2 挂载映射（可选）",
-                label(
-                    "只用内置 115 时留空挂载目录。使用 CD2 时，须在 MP 授权同一账号，秒传直接写入对应云端目录。"
-                ),
-                row(*paths),
             ),
         )
     ], defaults
@@ -144,10 +307,16 @@ def page(host, error):
             chip(f"最多重试 {policy.retries} 次" if policy.retries else "不自动重试"),
         )
     ]
-    if policy.mount:
-        summary.append(label(f"CD2 映射　{policy.mount} → {policy.remote}"))
-    else:
-        summary.append(label("仅保护内置 115，未配置 CD2 挂载。"))
+    summary.append(label(f"接管范围　{policy.description()}"))
+    if policy.mount and not policy.remote:
+        summary.append(
+            node(
+                "VAlert",
+                type="warning",
+                variant="tonal",
+                text="请先选择 115 网盘目录。当前范围的整理将被拦截。",
+            )
+        )
     if policy.retries:
         minutes = [policy.interval(i) for i in range(1, policy.retries + 1)]
         steps = []
@@ -178,4 +347,7 @@ def page(host, error):
                     label(reason),
                 ]
             )
-    return [panel("生效策略", *summary), panel("等待重试" + (f" · {total}" if total else ""), *tasks)]
+    return [
+        panel("生效策略", *summary),
+        panel("等待重试" + (f" · {total}" if total else ""), *tasks),
+    ]

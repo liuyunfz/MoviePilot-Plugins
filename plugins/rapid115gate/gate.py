@@ -5,8 +5,10 @@ import random
 import re
 import stat
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from functools import lru_cache
+from operator import eq
 from pathlib import Path
 from threading import Lock
 
@@ -28,6 +30,43 @@ def number(value, default, low, high):
         return default
 
 
+def absolute(value):
+    if not isinstance(value, str) or not value.startswith("/") or ".." in Path(value).parts:
+        raise ValueError("请选择不含 .. 的绝对路径")
+    return Path("/" + value.lstrip("/"))
+
+
+@dataclass(frozen=True)
+class Scope:
+    kind: str
+    storage: str
+    source: Path | None
+    target: Path
+    same_storage: Callable[[str, str], bool]
+
+    @classmethod
+    def read(cls, value, same_storage):
+        if not isinstance(value, dict) or value.get("kind") not in ("builtin", "cd2"):
+            raise ValueError("请选择有效的整理目录")
+        storage = value.get("storage")
+        if not isinstance(storage, str) or not storage:
+            raise ValueError("整理目录缺少目标存储")
+        return cls(
+            value["kind"],
+            storage,
+            absolute(value["source"]) if value.get("source") else None,
+            absolute(value.get("target")),
+            same_storage,
+        )
+
+    def matches(self, source, storage, target):
+        return (
+            target.is_relative_to(self.target)
+            and self.same_storage(self.storage, storage)
+            and (not self.source or Path(source).is_relative_to(self.source))
+        )
+
+
 @dataclass(frozen=True)
 class Policy:
     limit: int
@@ -35,27 +74,40 @@ class Policy:
     first: int
     cap: int
     mount: Path | None
-    remote: Path
+    remote: Path | None
     account: str
+    scope: Scope | None
 
     @classmethod
-    def read(cls, config):
-        mount = (config.get("mount") or "").strip().rstrip("/") or None
-        root = (config.get("remote") or "/").strip()
-        if (config.get("mount") or "").strip() and not mount:
+    def read(cls, config, same_storage=eq):
+        selection = config.get("scope")
+        scope = None
+        mount = None
+        root = Path("/")
+        if selection is None or selection == "manual":
+            # 兼容旧版手填映射。明确选择其他范围后忽略隐藏的旧字段。
+            raw = (config.get("mount") or "").strip()
+            if raw:
+                mount = absolute(raw)
+                root = absolute((config.get("remote") or "/").strip())
+        elif selection != "all":
+            scope = Scope.read(selection, same_storage)
+            if scope.kind == "cd2":
+                mount = scope.target
+                value = (config.get("cloud_path") or "").strip() or selection.get("suggested")
+                root = absolute(value) if value else None
+        if mount == Path("/"):
             raise ValueError("CD2 挂载目录不能是根目录")
-        for value in (mount, root):
-            if value is not None and (not value.startswith("/") or ".." in Path(value).parts):
-                raise ValueError("请填写不含 .. 的绝对路径")
         first = number(config.get("first"), 5, 1, 1440)
         return cls(
             number(config.get("limit"), 10240, 0, 1048576) * MIB,
             number(config.get("retries"), 10, 0, 30),
             first,
             number(config.get("cap"), 240, first, 1440),
-            Path(mount) if mount else None,
-            Path(root),
+            mount,
+            root,
             (config.get("account") or "").strip(),
+            scope,
         )
 
     def interval(self, retry):
@@ -66,18 +118,45 @@ class Policy:
         minutes = self.interval(retry)
         return max(60, round(minutes * 60 * random.uniform(0.9, 1)))
 
+    def mapping(self, storage):
+        # 保留旧版重试记录的格式，选定整理目录后额外固定源、存储和目标。
+        if self.scope:
+            return [
+                self.scope.kind,
+                self.scope.storage,
+                str(self.scope.source),
+                str(self.scope.target),
+                str(self.remote),
+                self.account if self.mount else "",
+            ]
+        return [str(self.mount), str(self.remote), self.account] if storage == "local" else []
+
+    def description(self):
+        if self.scope:
+            entry = f"{self.scope.source or '本地'} → {self.scope.storage} · {self.scope.target}"
+            if self.mount:
+                entry += f" → 115 {self.remote or '未选择目录，暂停整理'}"
+            return entry
+        if self.mount:
+            return f"全部内置 115，CD2 本地挂载 {self.mount} → 115 {self.remote}"
+        return "全部内置 115"
+
     def route(self, item, storage, operator, path, mode):
         if item.storage != "local" or mode not in ("copy", "move"):
             return None
-        if storage == "u115" or getattr(getattr(operator, "schema", None), "value", None) == "u115":
+        if self.scope and not self.scope.matches(item.path, storage, path):
+            return None
+        schema = getattr(operator, "schema", None)
+        native = storage == "u115" or getattr(schema, "value", schema) == "u115"
+        if native:
             return "115"
-        if (
-            storage == "local"
-            and self.mount
-            and path.is_relative_to(self.mount)
-            and not Path(item.path).is_relative_to(self.mount)
-        ):
-            return "CD2"
+        if self.scope and self.scope.kind == "builtin":
+            return "115"
+        if self.mount and path.is_relative_to(self.mount):
+            if storage == "local":
+                return None if Path(item.path).is_relative_to(self.mount) else "CD2"
+            if self.scope:
+                return "CD2"
         return None
 
 
@@ -173,9 +252,23 @@ class Gate:
         self._locks = [Lock() for _ in range(32)]
 
     def transfer(
-        self, original, fileitem, target_storage, source_oper, target_oper, target_file, transfer_type
+        self,
+        original,
+        fileitem,
+        target_storage,
+        source_oper,
+        target_oper,
+        target_file,
+        transfer_type,
     ):
-        args = fileitem, target_storage, source_oper, target_oper, target_file, transfer_type
+        args = (
+            fileitem,
+            target_storage,
+            source_oper,
+            target_oper,
+            target_file,
+            transfer_type,
+        )
         policy = self.policy
         route = policy.route(fileitem, target_storage, target_oper, target_file, transfer_type)
         if not route:
@@ -183,6 +276,8 @@ class Gate:
         path = Path(fileitem.path)
         if ".." in target_file.parts or not target_file.is_absolute():
             raise Review("目标路径无效")
+        if route == "CD2" and not policy.remote:
+            raise Review("请先在插件设置中选择对应的 115 网盘目录")
         remote = policy.remote / target_file.relative_to(policy.mount) if route == "CD2" else target_file
         with self._locks[hash(remote) % len(self._locks)]:
             version = identity(path)
@@ -225,9 +320,9 @@ class Gate:
             try:
                 item = confirm(pan, remote, receipt, size)
                 if route == "CD2":
-                    # 保持 MP 本地存储语义，挂载刷新后才允许删除源文件。
+                    # V3 跨存储移动会先执行 copy。远端 CD2 必须确认目标后才交回宿主。
                     mounted = target_oper.get_item_strict(target_file)
-                    if not mounted and transfer_type == "copy":
+                    if not mounted and transfer_type == "copy" and target_storage == "local":
                         # 云端已核对 ID 和大小。复制时保留源文件，按挂载位置返回回执。
                         self.logger.warning(f"{label} 云端已确认，CD2 尚未刷新，刮削可能需要稍后补跑")
                         item = item.model_copy(
@@ -241,6 +336,11 @@ class Gate:
                     else:
                         if not mounted or mounted.type != "file" or mounted.size != size:
                             raise Review("已秒传，CD2 挂载尚未同步，请刷新目录后核对")
+                        if target_storage != "local" and (
+                            not policy.scope.same_storage(mounted.storage, target_storage)
+                            or Path(mounted.path) != target_file
+                        ):
+                            raise Review("CD2 返回的存储或文件路径不匹配")
                         item = mounted
                 if identity(path) != version:
                     raise Review("秒传后源文件发生变化")
@@ -268,7 +368,12 @@ class Hooks:
 
         try:
             self.bind()
-            self.patch(TransHandler, "_TransHandler__transfer_command", self.command, static=True)
+            self.patch(
+                TransHandler,
+                "_TransHandler__transfer_command",
+                self.command,
+                static=True,
+            )
             self.active = True
         except Exception:
             self.stop()

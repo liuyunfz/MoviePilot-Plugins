@@ -164,3 +164,73 @@ def test_default_ten_gib_boundary(run, monkeypatch):
         run.execute()
     run.normal.assert_called_once()
     run.local.delete.assert_not_called()
+
+
+def test_selected_scope(run):
+    scope = {
+        "kind": "cd2",
+        "storage": "cloud",
+        "source": str(run.source.parent),
+        "target": "/115open/媒体库",
+        "suggested": "/媒体库",
+    }
+    config = {"scope": scope, "mount": "/cd2/115", "limit": 0}
+    run.engine.policy = gate.Policy.read(config)
+    target = Path("/115open/媒体库/剧集/ep.mkv")
+    operator = Mock()
+    operator.schema.value = "clouddrive"
+
+    def transfer(item=run.file, storage="cloud", path=target):
+        return run.engine.transfer(run.normal, item, storage, run.local, operator, path, "move")
+
+    assert transfer(storage="u115")[0] == "fallback"
+    assert transfer(storage="local", path=Path("/cd2/115/ep.mkv"))[0] == "fallback"
+    assert transfer(storage="other")[0] == "fallback"
+    assert transfer(path=Path("/115open/媒体库2/ep.mkv"))[0] == "fallback"
+    assert transfer(item=NS(storage="local", path=str(run.source.parent) + "2/ep.mkv"))[0] == "fallback"
+    run.pan._request_api.assert_not_called()
+    run.normal.reset_mock()
+    with pytest.raises(gate.Miss):
+        transfer()
+    run.pan.get_folder.assert_called_once_with(Path("/媒体库/剧集"))
+    run.engine.policy = gate.Policy.read({**config, "cloud_path": "/影视"})
+    run.pan.get_item_strict.side_effect = [None, run.target]
+    run.pan._request_api.return_value = {"state": True, "data": {"status": 2, "file_id": "8"}}
+    mounted = NS(storage="cloud", path=str(target), size=6, type="file")
+    operator.get_item_strict.return_value = mounted
+    assert transfer() == (mounted, "")
+    run.pan.get_folder.assert_called_with(Path("/影视/剧集"))
+    run.local.delete.assert_called_once_with(run.file)
+    run.normal.assert_not_called()
+
+
+def test_missing_cloud_path_and_remote_sync(run):
+    scope = {"kind": "cd2", "storage": "cd2", "source": "", "target": "/115open"}
+    run.engine.policy = gate.Policy.read({"scope": scope})
+    args = (run.normal, run.file, "cd2", run.local, run.local, Path("/115open/ep.mkv"), "copy")
+    with pytest.raises(gate.Review, match="选择"):
+        run.engine.transfer(*args)
+    run.pan._request_api.assert_not_called()
+    run.engine.policy = gate.Policy.read({"scope": scope, "cloud_path": "/"})
+    run.pan.get_item_strict.side_effect = [None, run.target]
+    run.pan._request_api.return_value = {"state": True, "data": {"status": 2, "file_id": "8"}}
+    run.local.get_item_strict.return_value = None
+    with pytest.raises(gate.Review, match="尚未同步"):
+        run.engine.transfer(*args)
+    run.local.delete.assert_not_called()
+    run.normal.assert_not_called()
+
+
+def test_configured_builtin_and_legacy_mount(run):
+    scope = {"kind": "builtin", "storage": "first", "source": str(run.source.parent), "target": "/Movies"}
+    policy = gate.Policy.read(
+        {"scope": scope, "mount": "/old"}, lambda a, b: a == b or (a, b) == ("first", "u115")
+    )
+    assert not policy.mount
+    assert policy.route(run.file, "u115", run.pan, Path("/Movies/1"), "copy") == "115"
+    assert not policy.route(run.file, "second", run.pan, Path("/Movies/1"), "copy")
+    assert not policy.route(run.file, "first", run.pan, Path("/Movies2/1"), "copy")
+    assert gate.Policy.read({"scope": "all", "mount": "/old"}).mount is None
+    assert gate.Policy.read({"mount": "/old"}).mapping("local") == ["/old", "/", ""]
+    with pytest.raises(ValueError):
+        gate.Policy.read({"scope": {**scope, "target": "/bad/../path"}})

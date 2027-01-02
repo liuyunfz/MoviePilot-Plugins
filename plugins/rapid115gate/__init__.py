@@ -9,19 +9,21 @@ from .host import Host, get_pan, logger
 
 class Rapid115Gate(_PluginBase):
     plugin_name = "115 秒传门禁"
-    plugin_desc = "大文件未命中秒传时延后整理，支持内置 115 和 CD2 挂载目录。"
+    plugin_desc = "选择 MP 整理目录，保护内置 115 和 CD2，大文件未命中秒传时延后重试。"
     plugin_icon = "clouddisk.png"
-    plugin_version = "1.0.0"
+    plugin_version = "1.1.0"
     plugin_author = "liuyunfz"
     author_url = "https://github.com/liuyunfz"
     plugin_config_prefix = "rapid115gate_"
     plugin_order = 29
     auth_level = 2
+    _saved = None
     _host = None
     _error = ""
 
     def init_plugin(self, config=None):
         self.stop_service()
+        self._saved = config
         self._error = ""
         if not config or not config.get("enabled"):
             return
@@ -31,7 +33,7 @@ class Rapid115Gate(_PluginBase):
             host.install()
             self._host = host
             logger.info(
-                f"【秒传门禁】已启用，CD2 挂载 {policy.mount or '未配置'}，"
+                f"【秒传门禁】已启用，接管 {policy.description()}，"
                 f"最多重试 {policy.retries} 次，间隔 {policy.first}–{policy.cap} 分钟"
             )
         except (ValueError, TypeError, ImportError, AttributeError, KeyError) as exc:
@@ -60,4 +62,7 @@ class Rapid115Gate(_PluginBase):
         return ui.page(self._host, self._error)
 
     def get_form(self):
-        return ui.form()
+        from app.helper.directory import DirectoryHelper
+        from app.helper.storage import StorageHelper
+
+        return ui.form(DirectoryHelper, StorageHelper, logger, self._saved)

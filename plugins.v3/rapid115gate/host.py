@@ -9,23 +9,6 @@ from app.sdk.logging import logger
 from .gate import Hooks, Miss, Review, identity
 
 
-def account_items():
-    from app.application.storage import StorageHelper
-
-    if not hasattr(StorageHelper, "get_storage_id"):
-        return None  # V3.3 之前每种存储只有一个账号，隐藏账号选择。
-    items = [{"title": "默认（首个 115）", "value": ""}]
-    try:
-        accounts = StorageHelper.get_storagies()
-    except (RuntimeError, ValueError):
-        logger.warning("【秒传门禁】存储列表暂不可用，可手动填写 115 实例 ID")
-        return []
-    for account in accounts:
-        if account.type == "u115" and account.id:
-            items.append({"title": account.name or account.id, "value": account.id})
-    return items
-
-
 def get_pan(account):
     from app.application.storage import StorageHelper
     from app.modules.filemanager.storages.u115 import U115Pan
@@ -51,7 +34,11 @@ class Host(Hooks):
 
         # V3.1.7 之前的覆盖流程会在上传前删除目标。对大文件保留旧版。
         if not hasattr(TransHandler, "_TransHandler__replace_target_with_steps"):
-            self.patch(TransHandler, "_TransHandler__resolve_overwrite_with_step", self.legacy_overwrite)
+            self.patch(
+                TransHandler,
+                "_TransHandler__resolve_overwrite_with_step",
+                self.legacy_overwrite,
+            )
             self.patch(TransHandler, "execute_transfer_plan", self.legacy_plan)
 
     def protected(self, item, storage, operator, target, mode):
@@ -115,9 +102,17 @@ class Host(Hooks):
         from sqlalchemy import func, select
         from sqlalchemy.exc import SQLAlchemyError
 
-        filters = (Pending.execution_state == "retry_wait", Pending.last_error.startswith("【秒传门禁】"))
+        filters = (
+            Pending.execution_state == "retry_wait",
+            Pending.last_error.startswith("【秒传门禁】"),
+        )
         query = (
-            select(Pending.src_path, Pending.retry_count, Pending.retry_due_at, Pending.last_error)
+            select(
+                Pending.src_path,
+                Pending.retry_count,
+                Pending.retry_due_at,
+                Pending.last_error,
+            )
             .where(*filters)
             .order_by(Pending.retry_due_at)
             .limit(100)
@@ -129,7 +124,14 @@ class Host(Hooks):
                 for path, retry, due, message in session.execute(query):
                     when = datetime.fromisoformat(due).replace(tzinfo=UTC).astimezone()
                     reason = message.removeprefix("【秒传门禁】").rsplit("，第 ", 1)[0]
-                    records.append((Path(path).name, retry, when.strftime("%m-%d %H:%M:%S"), reason))
+                    records.append(
+                        (
+                            Path(path).name,
+                            retry,
+                            when.strftime("%m-%d %H:%M:%S"),
+                            reason,
+                        )
+                    )
                 return total, records
         except (SQLAlchemyError, ValueError, TypeError) as exc:
             logger.warning(f"【秒传门禁】获取等待列表失败 ({type(exc).__name__})")
@@ -153,22 +155,29 @@ class Host(Hooks):
         payload = step.intent.payload
         prior = step.result.payload if step.result else {}
         source = payload["source"]
-        if source.get("storage") != "local" or payload["transfer_type"] not in ("copy", "move"):
+        if source.get("storage") != "local" or payload["transfer_type"] not in (
+            "copy",
+            "move",
+        ):
             return original(runner, step=step, execute=execute, observe=observe)
         policy = self.gate.policy
-        mapping = []
-        if payload["target_storage"] == "local":
-            if not prior.get("rapid115") and (
+        storage = payload["target_storage"]
+        if not prior.get("rapid115"):
+            if policy.scope and not policy.scope.matches(
+                source["path"], storage, Path(payload["target_path"])
+            ):
+                return original(runner, step=step, execute=execute, observe=observe)
+            if storage == "local" and (
                 not policy.mount or not Path(payload["target_path"]).is_relative_to(policy.mount)
             ):
                 return original(runner, step=step, execute=execute, observe=observe)
-            mapping = [str(policy.mount), str(policy.remote), policy.account]
+        mapping = policy.mapping(storage)
         token = self.running.set(True)
         try:
             try:
                 if prior.get("rapid115"):
                     if prior.get("mapping") != mapping:
-                        raise Review("CD2 映射已变化，请核对重试目标")
+                        raise Review("接管范围或 CD2 映射已变化，请核对重试目标")
                     if prior.get("version") != list(identity(Path(source["path"]))):
                         raise Review("退避期间源文件已变化")
                 result = execute()
