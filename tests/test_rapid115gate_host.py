@@ -19,7 +19,8 @@ from app.schemas.file import FileItem
 
 @pytest.fixture
 def scene(tmp_path):
-    with patch("app.sdk.plugin.base.PluginChain" if V3 else "app.plugins.PluginChian"):
+    sdk = Rapid115Gate.__bases__[0].__module__.startswith("app.sdk.")
+    with patch("app.sdk.plugin.base.PluginChain" if sdk else "app.plugins.PluginChian"):
         plugin = Rapid115Gate()
     config = {"enabled": True, "limit": 0, "retries": 1}
     before = TransHandler._TransHandler__transfer_command
@@ -204,20 +205,25 @@ def test_settings_and_queue_ui(scene):
     if V3:
         from app.application.storage import StorageHelper
 
-        accounts = [
-            NS(type="u115", name="家庭盘", id="pan-1", config={"secret": "private-token"}),
-            NS(type="local", name="本地", id="local"),
-        ]
-        with patch.object(StorageHelper, "get_storagies", return_value=accounts):
+        if not hasattr(StorageHelper, "get_storage_id"):
             form, defaults = plugin.get_form()
-        selector = next(n for n in walk(form) if n["component"] == "VSelect")
-        assert selector["props"]["items"][-1] == {"title": "家庭盘", "value": "pan-1"}
-        assert "private-token" not in json.dumps(form)
-        with patch.object(StorageHelper, "get_storagies", side_effect=RuntimeError):
-            fallback, _ = plugin.get_form()
-        assert any(
-            n["component"] == "VTextField" and n["props"].get("model") == "account" for n in walk(fallback)
-        )
+            assert "account" not in defaults
+        else:
+            accounts = [
+                NS(type="u115", name="家庭盘", id="pan-1", config={"secret": "private-token"}),
+                NS(type="local", name="本地", id="local"),
+            ]
+            with patch.object(StorageHelper, "get_storagies", return_value=accounts):
+                form, defaults = plugin.get_form()
+            selector = next(n for n in walk(form) if n["component"] == "VSelect")
+            assert selector["props"]["items"][-1] == {"title": "家庭盘", "value": "pan-1"}
+            assert "private-token" not in json.dumps(form)
+            with patch.object(StorageHelper, "get_storagies", side_effect=RuntimeError):
+                fallback, _ = plugin.get_form()
+            assert any(
+                n["component"] == "VTextField" and n["props"].get("model") == "account"
+                for n in walk(fallback)
+            )
     else:
         form, defaults = plugin.get_form()
     assert {n["props"]["model"] for n in walk(form) if "model" in n["props"]} == set(defaults)
@@ -250,3 +256,57 @@ def test_settings_and_queue_ui(scene):
     state = json.dumps(plugin.get_page(), ensure_ascii=False)
     assert "pending.mkv" in state and "other.mkv" not in state and "第 2 次重试" in state
     assert "未命中秒传" in state
+
+
+@pytest.mark.skipif(not V3, reason="V3 storage API")
+def test_v3_cd2_selects_expected_account(scene):
+    from app.application.storage import StorageHelper
+    from app.plugins.rapid115gate.gate import Review
+
+    get_pan = scene.plugin._host.gate.get_pan
+    with patch("app.modules.filemanager.storages.u115.U115Pan") as constructor:
+        if hasattr(StorageHelper, "get_storage_id"):
+            config = NS(type="u115", id="second")
+            with patch.object(StorageHelper, "get_storage", return_value=config) as get:
+                assert get_pan("second") is constructor.return_value
+            get.assert_called_once_with("second")
+            constructor.assert_called_once_with("second")
+        else:
+            assert get_pan("") is constructor.return_value
+            with pytest.raises(Review):
+                get_pan("second")
+            constructor.assert_called_once_with()
+
+
+@pytest.mark.skipif(
+    not V3 or hasattr(TransHandler, "_TransHandler__replace_target_with_steps"),
+    reason="V3 before staged replacement",
+)
+def test_legacy_v3_prevents_predelete(scene):
+    handler = TransHandler()
+    decision = handler._TransHandler__resolve_overwrite_with_step
+    kwargs = {
+        "step_runner": None,
+        "fileitem": scene.source,
+        "source_fileitem": scene.source.model_dump(mode="json"),
+        "meta": None,
+        "mediainfo": None,
+        "target_oper": scene.pan,
+        "target_storage": "u115",
+        "target_file": scene.dest,
+        "transfer_type": "move",
+        "overwrite_mode": "latest",
+        "need_notify": False,
+    }
+    with patch.object(handler, "_TransHandler__resolve_overwrite") as resolve:
+        for flags in [(True, False, None), (False, True, None)]:
+            resolve.return_value = flags
+            assert decision(**kwargs) == (False, False, None)
+            assert decision(**{**kwargs, "transfer_type": "link"}) == flags
+    leaf = NS(source_fileitem=kwargs["source_fileitem"], target_storage="u115", target_path=str(scene.dest))
+    checkpoint = NS(items=(leaf,), preview=False, skip_reason=None, resolved_transfer_type="move")
+    cleanup = Mock()
+    result = handler.execute_transfer_plan(checkpoint, target_oper=scene.pan, cleanup_before_transfer=cleanup)
+    assert not result.success and "提前清理" in result.message
+    cleanup.assert_not_called()
+    scene.pan.delete.assert_not_called()

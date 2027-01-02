@@ -12,6 +12,8 @@ from .gate import Hooks, Miss, Review, identity
 def account_items():
     from app.application.storage import StorageHelper
 
+    if not hasattr(StorageHelper, "get_storage_id"):
+        return None  # V3.3 之前每种存储只有一个账号，隐藏账号选择。
     items = [{"title": "默认（首个 115）", "value": ""}]
     try:
         accounts = StorageHelper.get_storagies()
@@ -28,6 +30,10 @@ def get_pan(account):
     from app.application.storage import StorageHelper
     from app.modules.filemanager.storages.u115 import U115Pan
 
+    if not hasattr(StorageHelper, "get_storage_id"):
+        if account:
+            raise Review("当前 MP 只支持单账号，无法使用指定的 115 存储实例")
+        return U115Pan()
     config = StorageHelper().get_storage(account or "u115")
     if not config or config.type != "u115" or not config.id:
         raise Miss("CD2 未匹配已授权的 MP 115 存储实例")
@@ -37,10 +43,67 @@ def get_pan(account):
 class Host(Hooks):
     def bind(self):
         from app.chain.transfer import execution
+        from app.modules.filemanager.transhandler import TransHandler
 
         self.execution = execution
         self.running = ContextVar("rapid115_step", default=False)
         self.patch(execution._DurableTransferStepRunner, "_execute_attempt", self.attempt)
+
+        # V3.1.7 之前的覆盖流程会在上传前删除目标。对大文件保留旧版。
+        if not hasattr(TransHandler, "_TransHandler__replace_target_with_steps"):
+            self.patch(TransHandler, "_TransHandler__resolve_overwrite_with_step", self.legacy_overwrite)
+            self.patch(TransHandler, "execute_transfer_plan", self.legacy_plan)
+
+    def protected(self, item, storage, operator, target, mode):
+        policy = self.gate.policy
+        if not policy.route(item, storage, operator, Path(target), mode):
+            return False
+        try:
+            return identity(Path(item.path))[2] > policy.limit
+        except (OSError, Review):
+            return True
+
+    def legacy_overwrite(self, original, handler, **kwargs):
+        overwrite, prune, failure = original(handler, **kwargs)
+        if (
+            not failure
+            and (overwrite or prune)
+            and self.protected(
+                kwargs["fileitem"],
+                kwargs["target_storage"],
+                kwargs["target_oper"],
+                kwargs["target_file"],
+                kwargs["transfer_type"],
+            )
+        ):
+            # 禁止预删除同名文件和历史版本，后续门禁仍会严格检查目标是否存在。
+            return False, False, None
+        return overwrite, prune, failure
+
+    def legacy_plan(self, original, handler, checkpoint, **kwargs):
+        # 旧版手动重整的旧目标清理独立于覆盖决策，可能连同父目录一起移除。
+        if kwargs.get("cleanup_before_transfer") and not checkpoint.preview and not checkpoint.skip_reason:
+            from app.schemas.file import FileItem
+            from app.schemas.transfer import TransferInfo
+
+            for leaf in checkpoint.items:
+                source = FileItem.model_validate(leaf.source_fileitem)
+                if self.protected(
+                    source,
+                    leaf.target_storage,
+                    kwargs["target_oper"],
+                    leaf.target_path,
+                    checkpoint.resolved_transfer_type,
+                ):
+                    message = "【秒传门禁】旧版 MP 重整会提前清理旧目标，已停止。请改用新目标整理。"
+                    logger.warning(message)
+                    return TransferInfo(
+                        success=False,
+                        fileitem=source,
+                        message=message,
+                        transfer_type=checkpoint.resolved_transfer_type,
+                    )
+        return original(handler, checkpoint, **kwargs)
 
     def services(self):
         return []

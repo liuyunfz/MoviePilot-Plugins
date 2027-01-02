@@ -37,14 +37,15 @@
     "name": "115 秒传门禁",
     "description": "内置 115 和 CD2 挂载目录的秒传检查。超过 10 GB 默认拦截普通上传，支持退避重试。",
     "labels": "115,CloudDrive2,秒传,整理",
-    "version": "2.0.0",
+    "version": "2.0.1",
     "icon": "clouddisk.png",
     "author": "liuyunfz",
     "level": 2,
     "history": {
+      "v2.0.1": "最低版本降至 MoviePilot V3.0.0，兼容早期插件入口和单账号 115，防止旧版整理在秒传前删除已有文件。",
       "v2.0.0": "支持大文件秒传门禁、分段校验、退避错峰与重试上限。复用 V3 持久整理队列。"
     },
     "plugin_readme": "https://raw.githubusercontent.com/liuyunfz/MoviePilot-Plugins/main/doc/rapid115gate.md",
-    "system_version": ">=3.4.2,<4"
+    "system_version": ">=3.0.0,<4"
   }
 }

@@ -1,6 +1,12 @@
 """MoviePilot 115 秒传门禁。"""
 
-from app.sdk.plugin import _PluginBase
+try:
+    from app.sdk.plugin import _PluginBase
+except ModuleNotFoundError as exc:
+    if exc.name != "app.sdk.plugin":
+        raise
+    # V3.0.0–3.0.2 仍由 app.plugins 提供插件基类。
+    from app.plugins import _PluginBase
 
 from . import ui
 from .gate import Gate, Policy
@@ -11,7 +17,7 @@ class Rapid115Gate(_PluginBase):
     plugin_name = "115 秒传门禁"
     plugin_desc = "大文件未命中秒传时延后整理，支持内置 115 和 CD2 挂载目录。"
     plugin_icon = "clouddisk.png"
-    plugin_version = "2.0.0"
+    plugin_version = "2.0.1"
     plugin_author = "liuyunfz"
     author_url = "https://github.com/liuyunfz"
     plugin_config_prefix = "rapid115gate_"
